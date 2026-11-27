@@ -284,6 +284,10 @@ pub(crate) struct BurstObservatoryRuntime {
     selection: Arc<OutboundSelectionOverlay>,
     probes: BurstProbes,
     network_changes: watch::Receiver<u64>,
+    /// Nowa fork: when each subject was last pinged, for the cooldown of the
+    /// pings that failures of real traffic bring.
+    last_ping: HashMap<OutboundNodeId, tokio::time::Instant>,
+    reprobe_cooldown: Duration,
 }
 
 /// What one ping needs, shared by every ping task.
@@ -305,8 +309,17 @@ impl BurstObservatoryRuntime {
         bootstrap_resolver: Arc<dyn DnsResolver>,
         transport_dialer: Arc<TransportDialer>,
     ) -> Self {
+        // Nowa fork: flows that fail to open through a subject are reported
+        // here too, as they are to the classic observatory.
+        for node in &nodes {
+            if let Some(slot) = selection.leaf_index(*node) {
+                selection.failure_reports().watch(slot, true);
+            }
+        }
         Self {
             ping: Arc::new(ping),
+            last_ping: HashMap::new(),
+            reprobe_cooldown: FAILURE_REPROBE_COOLDOWN,
             nodes,
             selection,
             network_changes: transport_dialer.network_changes().observe(),
@@ -317,6 +330,64 @@ impl BurstObservatoryRuntime {
                 transport_dialer,
             },
         }
+    }
+}
+
+impl Drop for BurstObservatoryRuntime {
+    fn drop(&mut self) {
+        for node in &self.nodes {
+            if let Some(slot) = self.selection.leaf_index(*node) {
+                self.selection.failure_reports().watch(slot, false);
+            }
+        }
+    }
+}
+
+impl BurstObservatoryRuntime {
+    #[cfg(test)]
+    fn with_reprobe_cooldown(mut self, cooldown: Duration) -> Self {
+        self.reprobe_cooldown = cooldown;
+        self
+    }
+
+    /// Nowa fork. The subjects real traffic failed through that may be pinged
+    /// now, and when the earliest of those still cooling down may be.
+    ///
+    /// Xray-core's burst observatory learns of a dead server from its
+    /// scheduled pings alone: with `interval: 1m` and `sampling: 4` a server
+    /// that stopped answering keeps its place for up to four minutes. A flow
+    /// that fails to open through a subject has it pinged again at once, at
+    /// most every `FAILURE_REPROBE_COOLDOWN`. The ping is an ordinary sample
+    /// of the window, so a server that is gone loses its last good sample
+    /// after `sampling` such pings, and one that answers is confirmed alive.
+    fn take_reported(
+        &mut self,
+        now: tokio::time::Instant,
+    ) -> (Vec<OutboundNodeId>, Option<tokio::time::Instant>) {
+        let mut due = Vec::new();
+        let mut next = None::<tokio::time::Instant>;
+        for node in &self.nodes {
+            let Some(slot) = self.selection.leaf_index(*node) else {
+                continue;
+            };
+            if !self.selection.failure_reports().is_pending(slot) {
+                continue;
+            }
+            let ready = self
+                .last_ping
+                .get(node)
+                .map(|last| *last + self.reprobe_cooldown);
+            match ready {
+                Some(ready) if ready > now => {
+                    next = Some(next.map_or(ready, |next| next.min(ready)));
+                }
+                _ => {
+                    self.selection.failure_reports().clear(slot);
+                    due.push(*node);
+                }
+            }
+        }
+        (due, next)
     }
 }
 
@@ -509,6 +580,10 @@ async fn run_burst_round(
         .selection
         .expire_health_samples(std::time::Instant::now());
 
+    // Nowa fork: when a subject reported by real traffic, still cooling
+    // down, may be pinged.
+    let mut reported_due = Some(tokio::time::Instant::now());
+
     loop {
         let due = schedule.get(next).map(|ping| started + ping.offset);
         tokio::select! {
@@ -518,6 +593,20 @@ async fn run_burst_round(
                 return BurstRoundEnd::NetworkChanged;
             }
             () = tokio::time::sleep_until(deadline) => return BurstRoundEnd::Elapsed,
+            () = reported_or_due(runtime.selection.failure_reports(), reported_due), if tasks.len() < MAX_CONCURRENT_HEALTH_PROBES => {
+                let now = tokio::time::Instant::now();
+                let (reported, later) = runtime.take_reported(now);
+                reported_due = later;
+                for node in reported {
+                    let Some(role) = gate.admit(now) else {
+                        continue;
+                    };
+                    runtime.last_ping.insert(node, now);
+                    let probes = runtime.probes.clone();
+                    let ping = Arc::clone(&runtime.ping);
+                    tasks.spawn(async move { (node, role, burst_ping(&probes, &ping, node).await) });
+                }
+            }
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
                 let Ok((node, role, sample)) = joined else {
                     gate.canary_lost();
@@ -550,6 +639,7 @@ async fn run_burst_round(
                     continue;
                 };
                 let node = runtime.nodes[subject];
+                runtime.last_ping.insert(node, tokio::time::Instant::now());
                 let probes = runtime.probes.clone();
                 let ping = Arc::clone(&runtime.ping);
                 tasks.spawn(async move { (node, role, burst_ping(&probes, &ping, node).await) });
@@ -594,17 +684,18 @@ async fn burst_ping(
     // operator. Its answer proves the outbound alive and is the sample; only
     // when both fail does Xray-core's judgement below apply. Costs one request
     // per failed ping.
-    let witness = witness_destination(&ping.destination);
-    if let Ok(delay) = burst_request(
-        probes,
-        ping,
-        witness,
-        outbound_tag_for_witness,
-        ProbePath::Outbound,
-    )
-    .await
-    {
-        return BurstSample::Rtt(delay);
+    if let Some(witness) = witness_destination(&ping.destination) {
+        if let Ok(delay) = burst_request(
+            probes,
+            ping,
+            witness,
+            outbound_tag_for_witness,
+            ProbePath::Outbound,
+        )
+        .await
+        {
+            return BurstSample::Rtt(delay);
+        }
     }
     if let Some(connectivity) = &ping.connectivity {
         if burst_request(probes, ping, connectivity, None, ProbePath::Direct)
@@ -621,13 +712,28 @@ const WITNESS_DESTINATION_CLOUDFLARE: &str = "https://cp.cloudflare.com/generate
 const WITNESS_DESTINATION_GOOGLE: &str = "https://www.gstatic.com/generate_204";
 
 /// The second-opinion URL for a failed ping of `destination`: always another
-/// operator than the configured one.
-fn witness_destination(destination: &str) -> &'static str {
-    if destination.to_ascii_lowercase().contains("cloudflare") {
+/// operator than the configured one. Only an `https` destination named by a
+/// domain has one. A destination given by address, `localhost` or plain
+/// `http` is a server someone chose on purpose, a test bed's included, and
+/// its failure is counted as Xray-core counts it.
+fn witness_destination(destination: &str) -> Option<&'static str> {
+    let lowered = destination.to_ascii_lowercase();
+    let rest = lowered.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = if host.starts_with('[') {
+        return None;
+    } else {
+        host.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() || host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    Some(if host.ends_with("cloudflare.com") {
         WITNESS_DESTINATION_GOOGLE
     } else {
         WITNESS_DESTINATION_CLOUDFLARE
-    }
+    })
 }
 
 async fn burst_request(
@@ -654,6 +760,14 @@ async fn burst_request(
         ProbeStatusPolicy::AnyResponse,
     )
     .await
+}
+
+/// Resolves when real traffic reports a failure, or at `due`.
+async fn reported_or_due(reports: &FailureReports, due: Option<tokio::time::Instant>) {
+    tokio::select! {
+        () = reports.notified() => {}
+        () = sleep_until_due(due) => {}
+    }
 }
 
 async fn sleep_until_due(due: Option<tokio::time::Instant>) {
@@ -1261,16 +1375,23 @@ mod tests {
     fn witness_destination_is_another_operator() {
         assert_eq!(
             witness_destination("https://www.gstatic.com/generate_204"),
-            WITNESS_DESTINATION_CLOUDFLARE
+            Some(WITNESS_DESTINATION_CLOUDFLARE)
         );
         assert_eq!(
-            witness_destination("https://CP.Cloudflare.com/generate_204"),
-            WITNESS_DESTINATION_GOOGLE
+            witness_destination("https://CP.Cloudflare.com:443/generate_204"),
+            Some(WITNESS_DESTINATION_GOOGLE)
         );
-        assert_eq!(
-            witness_destination("http://example.com/"),
-            WITNESS_DESTINATION_CLOUDFLARE
-        );
+        // A destination by address, on this machine or over plain HTTP is
+        // judged alone.
+        for alone in [
+            "http://www.gstatic.com/generate_204",
+            "https://127.0.0.1:8443/generate_204",
+            "https://[::1]/generate_204",
+            "https://localhost/generate_204",
+            "http://127.0.0.1:1/",
+        ] {
+            assert_eq!(witness_destination(alone), None, "{alone}");
+        }
     }
 
     #[test]
@@ -2248,6 +2369,98 @@ mod tests {
     /// open through its dead server, the SOCKS inbound reports it, the
     /// observatory confirms it with two probes and the next flow takes the
     /// other server, all long before the ten-minute probe interval.
+    /// Nowa fork: under the burst observatory a server that went away is left
+    /// once the flows failing through it have had it pinged `sampling` times,
+    /// long before the scheduled pings of a twenty-minute period would.
+    #[tokio::test]
+    async fn burst_pings_a_subject_again_when_real_traffic_fails_through_it() {
+        let (port_a, _, server_a) = socks_server(Duration::ZERO).await;
+        let (port_b, connects_b, server_b) = socks_server(Duration::from_millis(200)).await;
+        let config = parse(&json!({
+            "inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1",
+                "port": 0, "settings": {"auth": "noauth"}}],
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom"},
+                socks("proxy-a", "127.0.0.1", port_a),
+                socks("proxy-b", "127.0.0.1", port_b),
+            ],
+            "routing": {
+                "balancers": [{"tag": "auto", "selector": ["proxy-"],
+                    "strategy": {"type": "leastPing"}, "fallbackTag": "direct"}],
+                "rules": [{"type": "field", "inboundTag": ["socks-in"], "balancerTag": "auto"}],
+            },
+        }));
+        let mut core = crate::Core::new(config).expect("build core");
+        core.start().await.expect("start core");
+        let router = Arc::clone(&core.outbound_router);
+        let ping = BurstPingConfig {
+            destination: "http://192.0.2.1/generate_204".to_owned(),
+            connectivity: None,
+            interval: Duration::from_secs(600),
+            sampling: 2,
+            timeout: Duration::from_secs(5),
+            http_method: "GET".to_owned(),
+        };
+        let selection = router.selection();
+        selection.use_burst_health(crate::outbound::BurstHealthPolicy {
+            sampling: ping.sampling as usize,
+            validity: Duration::from_secs(2400),
+        });
+        let nodes = router
+            .graph()
+            .leaf_nodes_matching_prefixes(&["proxy-".to_owned()]);
+        let proxy_a = router.graph().node_for_tag("proxy-a").unwrap();
+        let proxy_b = router.graph().node_for_tag("proxy-b").unwrap();
+        let resolver = crate::system_dns_resolver();
+        let runtime = BurstObservatoryRuntime::new(
+            ping,
+            nodes,
+            Arc::clone(&router),
+            router.selection_handle(),
+            Arc::clone(&resolver),
+            resolver,
+            Arc::new(TransportDialer::system().expect("system dialer")),
+        )
+        .with_reprobe_cooldown(Duration::from_millis(50));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let observer = tokio::spawn(run_burst_observatory(runtime, shutdown_rx));
+        wait_for_state(selection, proxy_a, OutboundHealthState::Healthy).await;
+        wait_for_state(selection, proxy_b, OutboundHealthState::Healthy).await;
+
+        // `proxy-a`'s server goes away. Its one good sample would stand until
+        // the scheduled pings of the period replaced it.
+        server_a.abort();
+        let _ = server_a.await;
+        let inbound = core.inbound_addr(Some("socks-in")).unwrap();
+        // Each failed flow brings one ping; `sampling` of them empty the
+        // window of its last success.
+        for _ in 0..20 {
+            if selection.health_state_of(proxy_a) == OutboundHealthState::Unhealthy {
+                break;
+            }
+            let _ = socks_connect(inbound).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        wait_for_state(selection, proxy_a, OutboundHealthState::Unhealthy).await;
+        assert_eq!(
+            selection.health_state_of(proxy_b),
+            OutboundHealthState::Healthy
+        );
+
+        let before = connects_b.load(Ordering::Acquire);
+        assert_eq!(socks_connect(inbound).await, 0);
+        assert_eq!(connects_b.load(Ordering::Acquire), before + 1);
+
+        shutdown_tx.send(true).expect("observer listens");
+        observer.await.expect("observer stops");
+        // The observatory that stopped no longer watches its subjects.
+        selection.report_dial_failure(proxy_b);
+        let slot = selection.leaf_index(proxy_b).unwrap();
+        assert!(!selection.failure_reports().is_pending(slot));
+        core.stop().await.expect("stop core");
+        server_b.abort();
+    }
+
     #[tokio::test]
     async fn a_dead_server_is_left_after_a_failed_flow_and_two_probes() {
         let (port_a, _, server_a) = socks_server(Duration::ZERO).await;
