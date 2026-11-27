@@ -572,6 +572,7 @@ async fn burst_ping(
         .node(node)
         .and_then(|node| node.tag())
         .map(ToOwned::to_owned);
+    let outbound_tag_for_witness = outbound_tag.clone();
     let error = match burst_request(
         probes,
         ping,
@@ -584,6 +585,27 @@ async fn burst_ping(
         Ok(delay) => return BurstSample::Rtt(delay),
         Err(error) => error,
     };
+    // Nowa fork: a destination that does not answer is not a dead outbound.
+    // On 2026-11-27 `www.gstatic.com` stopped answering through every outbound
+    // of a balancer chain whose servers were up and carrying traffic; all of
+    // them lost their samples at once and the chain fell through to `block`,
+    // while the `connectivity` URL, fetched directly, kept answering. Before a
+    // failure counts, the same outbound is asked for a second URL of another
+    // operator. Its answer proves the outbound alive and is the sample; only
+    // when both fail does Xray-core's judgement below apply. Costs one request
+    // per failed ping.
+    let witness = witness_destination(&ping.destination);
+    if let Ok(delay) = burst_request(
+        probes,
+        ping,
+        witness,
+        outbound_tag_for_witness,
+        ProbePath::Outbound,
+    )
+    .await
+    {
+        return BurstSample::Rtt(delay);
+    }
     if let Some(connectivity) = &ping.connectivity {
         if burst_request(probes, ping, connectivity, None, ProbePath::Direct)
             .await
@@ -593,6 +615,19 @@ async fn burst_ping(
         }
     }
     BurstSample::Failed(error.health_failure())
+}
+
+const WITNESS_DESTINATION_CLOUDFLARE: &str = "https://cp.cloudflare.com/generate_204";
+const WITNESS_DESTINATION_GOOGLE: &str = "https://www.gstatic.com/generate_204";
+
+/// The second-opinion URL for a failed ping of `destination`: always another
+/// operator than the configured one.
+fn witness_destination(destination: &str) -> &'static str {
+    if destination.to_ascii_lowercase().contains("cloudflare") {
+        WITNESS_DESTINATION_GOOGLE
+    } else {
+        WITNESS_DESTINATION_CLOUDFLARE
+    }
 }
 
 async fn burst_request(
@@ -1220,6 +1255,22 @@ mod tests {
             .map(|ping| ping.offset)
             .collect::<std::collections::BTreeSet<_>>();
         assert!(distinct.len() > 20, "pings must not fire together");
+    }
+
+    #[test]
+    fn witness_destination_is_another_operator() {
+        assert_eq!(
+            witness_destination("https://www.gstatic.com/generate_204"),
+            WITNESS_DESTINATION_CLOUDFLARE
+        );
+        assert_eq!(
+            witness_destination("https://CP.Cloudflare.com/generate_204"),
+            WITNESS_DESTINATION_GOOGLE
+        );
+        assert_eq!(
+            witness_destination("http://example.com/"),
+            WITNESS_DESTINATION_CLOUDFLARE
+        );
     }
 
     #[test]
