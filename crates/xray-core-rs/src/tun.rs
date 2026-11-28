@@ -5105,6 +5105,24 @@ async fn bridge_udp_flow(
                     "blackhole",
                 );
             }
+            // Nowa fork: a routing rule that sends QUIC to a blackhole
+            // (`network: udp, port: 443 -> block`, common in subscription
+            // templates to push clients onto TCP) used to swallow the flow in
+            // silence. An application whose QUIC connection predates the VPN
+            // kept retransmitting into it until its own timeout, so a video
+            // application showed nothing until the user refreshed it. The
+            // host is told once that the port is unreachable, as the Vision
+            // rejection below tells it: its QUIC stack fails at once and
+            // falls back to TCP. The flow is still opened, accounted and
+            // absorbed as before. A blackhole with an `http` response answers
+            // with that instead, as Xray's TUN inbound does, and other
+            // blackholed UDP stays silent.
+            if dial_target.port == 443 && blackhole.response_bytes().is_empty() {
+                if let Some(reply) = icmp_port_unreachable_reply(&first_packet) {
+                    let _ = context.tun.push_outbound(reply).await;
+                }
+                context.tun.record_udp_quic_blocked();
+            }
             drop(first_payload);
             drop(first_packet);
             blackhole::absorb_blackholed_udp_flow(

@@ -400,9 +400,12 @@ async fn tun_tcp_sniffed_domain_blackhole_replies_without_reset() {
 
 /// As with SOCKS, each blackholed TUN UDP flow is routed once and then absorbs
 /// its datagrams. Xray's TUN inbound returns an `http` response as one UDP
-/// packet from the original destination; nothing answers with ICMP.
+/// packet from the original destination. Nowa fork: a blackhole with no
+/// response answers the first datagram of a flow to port 443 with one ICMP
+/// port unreachable, so that a QUIC stack falls back to TCP at once; nothing
+/// else answers with ICMP.
 #[tokio::test]
-async fn tun_udp_blackhole_answers_once_and_absorbs_the_flow_without_icmp_or_socket() {
+async fn tun_udp_blackhole_answers_once_and_absorbs_the_flow_without_a_socket() {
     timeout(Duration::from_secs(5), async {
         let (mut core, protector) = start_blackhole_core(false).await;
         let client_addr = Ipv4Addr::new(10, 10, 0, 2);
@@ -423,9 +426,24 @@ async fn tun_udp_blackhole_answers_once_and_absorbs_the_flow_without_icmp_or_soc
             }
             sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(packets.len(), 1, "{packets:?}");
+        assert_eq!(packets.len(), 2, "{packets:?}");
+        // IPv4 protocol numbers: 17 is UDP, 1 is ICMP.
+        let http_reply = packets
+            .iter()
+            .find(|packet| packet[9] == 17)
+            .expect("the http blackhole answers with one UDP packet");
+        let icmp_reply = packets
+            .iter()
+            .find(|packet| packet[9] == 1)
+            .expect("the silent blackhole answers QUIC with one ICMP error");
+        // Destination unreachable (type 3), port unreachable (code 3), sent
+        // from the blackholed destination to the client.
+        let header = usize::from(icmp_reply[0] & 0x0f) * 4;
+        assert_eq!(&icmp_reply[header..header + 2], &[3, 3], "{icmp_reply:?}");
+        assert_eq!(&icmp_reply[12..16], &none_destination.octets());
+        assert_eq!(&icmp_reply[16..20], &client_addr.octets());
         assert_ipv4_udp_packet(
-            &packets[0],
+            http_reply,
             http_destination,
             443,
             client_addr,
