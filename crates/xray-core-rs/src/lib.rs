@@ -50,6 +50,7 @@ mod udp_ingress;
 pub use sniffing::{sniff_initial_payload_for_fuzzing, sniff_quic_initial_sni_for_fuzzing};
 
 const TUN_INBOUND_QUEUE_DEPTH: usize = 1024;
+const MOBILE_TUN_INBOUND_QUEUE_DEPTH: usize = 2048;
 const TUN_OUTBOUND_QUEUE_DEPTH: usize = 4096;
 const GENERATED_DNS_TAG_PREFIX: &str = "xray.system.";
 
@@ -320,7 +321,15 @@ impl TunRuntimeOptions {
                 inbound_queue_depth: 2048,
                 outbound_queue_depth: 8192,
             },
-            TunRuntimeProfile::Default | TunRuntimeProfile::Mobile | TunRuntimeProfile::Desktop => {
+            // NowaVPN: a phone on fast Wi-Fi reads bursts from the TUN
+            // faster than one queue of 1024 drains; 2048 packets hold at
+            // most 3 MiB, and only while the burst lasts.
+            TunRuntimeProfile::Mobile => TunQueueOptions {
+                mtu: self.mtu.get(),
+                inbound_queue_depth: MOBILE_TUN_INBOUND_QUEUE_DEPTH,
+                outbound_queue_depth: TUN_OUTBOUND_QUEUE_DEPTH,
+            },
+            TunRuntimeProfile::Default | TunRuntimeProfile::Desktop => {
                 TunQueueOptions {
                     mtu: self.mtu.get(),
                     inbound_queue_depth: TUN_INBOUND_QUEUE_DEPTH,

@@ -2650,7 +2650,10 @@ async fn tun_tcp_timings_stay_zero_when_collection_disabled() {
     .await
     .unwrap();
 
-    assert_eq!(stats.tcp_open_events, 0);
+    // NowaVPN: opens are counted without timings too; durations are not.
+    assert_eq!(stats.tcp_open_events, 1);
+    assert_eq!(stats.tcp_open_duration_ms_total, 0);
+    assert_eq!(stats.tcp_open_duration_ms_max, 0);
     assert_eq!(stats.tcp_first_byte_events, 0);
 }
 

@@ -1962,6 +1962,7 @@ struct TcpBridgePermits {
     dns_flow: Option<OwnedSemaphorePermit>,
 }
 
+#[derive(Clone)]
 struct TcpDialCandidate {
     target: Target,
     dns_upstream: Option<dns_proxy::DnsProxyUpstream>,
@@ -3632,7 +3633,17 @@ async fn bridge_tcp_flow_inner(
 
     let dial_candidates = destination.dial_candidates();
     let dial_candidate_count = dial_candidates.len();
-    for (candidate_index, candidate) in dial_candidates.into_iter().enumerate() {
+    // NowaVPN: an open through a balancer's member that the server refused
+    // or broke off is tried again through the balancer's next member, while
+    // the flow is young. No client byte has gone out yet: the client's data
+    // is written only once the stream is open.
+    let retry_started = TokioInstant::now();
+    let mut retry_excluded: Vec<crate::outbound::OutboundNodeId> = Vec::new();
+    let mut next_candidate = 0usize;
+    while next_candidate < dial_candidate_count {
+        let candidate_index = next_candidate;
+        next_candidate += 1;
+        let candidate = dial_candidates[candidate_index].clone();
         let dial_target = candidate.target;
         let dns_upstream = candidate.dns_upstream;
         let routing_inbound_tag = dns_upstream
@@ -3695,18 +3706,21 @@ async fn bridge_tcp_flow_inner(
                                     )
                                 })
                         } else {
-                            context.outbound_router
-                                .select_tcp_session_outbound_with_tag_and_resolver(
-                                    &route,
-                                    &dial_target,
-                                    &dial_target,
-                                    true,
-                                    context.dns_resolver.as_ref(),
-                                )
-                                .await
-                                .map(|selection| {
-                                    (selection.outbound, selection.tag, Some(selection.node))
-                                })
+                            crate::outbound::with_retry_excluded(
+                                retry_excluded.clone(),
+                                context.outbound_router
+                                    .select_tcp_session_outbound_with_tag_and_resolver(
+                                        &route,
+                                        &dial_target,
+                                        &dial_target,
+                                        true,
+                                        context.dns_resolver.as_ref(),
+                                    ),
+                            )
+                            .await
+                            .map(|selection| {
+                                (selection.outbound, selection.tag, Some(selection.node))
+                            })
                         }
                     };
                     if let Some(remaining) = selection_remaining {
@@ -3721,6 +3735,18 @@ async fn bridge_tcp_flow_inner(
             }
         };
         let (outbound, outbound_tag, outbound_node) = match outbound_result {
+            // NowaVPN: a retry goes only to another balancer member; the
+            // route's fallback or default outbound would send the flow
+            // somewhere its rules did not, so the first failure stands.
+            Ok((_, _, node))
+                if !retry_excluded.is_empty()
+                    && !node.is_some_and(|node| {
+                        !retry_excluded.contains(&node)
+                            && is_tcp_retry_member(&context, node)
+                    }) =>
+            {
+                break;
+            }
             Ok((TcpSessionOutbound::Transport(outbound), tag, node)) => (outbound, tag, node),
             Ok((TcpSessionOutbound::Blackhole(blackhole), outbound_tag, _)) => {
                 drop(pending_open);
@@ -3748,7 +3774,10 @@ async fn bridge_tcp_flow_inner(
                 continue;
             }
             Err(error) => {
-                last_failure = Some((error, None));
+                // NowaVPN: a retry that finds no route keeps the open's error.
+                if retry_excluded.is_empty() {
+                    last_failure = Some((error, None));
+                }
                 continue;
             }
         };
@@ -3843,7 +3872,25 @@ async fn bridge_tcp_flow_inner(
                 if let Some(node) = outbound_node {
                     context.outbound_router.report_open_error(node, &error);
                 }
+                let retry = !is_dns_proxy
+                    && retry_excluded.len() < TCP_OPEN_RETRY_MAX
+                    && retry_started.elapsed() < TCP_OPEN_RETRY_BUDGET
+                    && crate::health::is_dial_failure(&error)
+                    && outbound_node.is_some_and(|node| is_tcp_retry_member(&context, node));
                 last_failure = Some((error.to_string(), outbound_tag));
+                if let (true, Some(node)) = (retry, outbound_node) {
+                    retry_excluded.push(node);
+                    next_candidate = candidate_index;
+                    if context.runtime_logger.is_enabled() {
+                        context.runtime_logger.debug(|| {
+                            format!(
+                                "Debug tcpOpenRetry target={} attempt={}",
+                                crate::debug_log::target_label(&client_target),
+                                retry_excluded.len()
+                            )
+                        });
+                    }
+                }
             }
             Err(_) => {
                 // A DNS upstream's share of the query deadline can be shorter
@@ -3979,6 +4026,8 @@ async fn bridge_tcp_flow_inner(
         );
         Some(duration_ms)
     } else {
+        // NowaVPN: the open is counted without timings too, for reports.
+        context.tun.record_tcp_open_untimed(is_tcp443);
         None
     };
     let connection_traffic = connection.traffic();
@@ -6140,6 +6189,21 @@ fn release_idle_tcp_send_buffers(
         flow.send_buffer_idle_since = None;
     }
     next_release
+}
+
+/// NowaVPN: how long after its first try a TUN flow may still try its
+/// open through another balancer member, and how many more tries it gets.
+const TCP_OPEN_RETRY_BUDGET: Duration = Duration::from_secs(1);
+const TCP_OPEN_RETRY_MAX: usize = 2;
+
+/// Whether leaf `node` is a balancer's member, which a retry may replace.
+fn is_tcp_retry_member(context: &TunRuntimeContext, node: crate::outbound::OutboundNodeId) -> bool {
+    context
+        .outbound_router
+        .graph()
+        .selector_groups()
+        .iter()
+        .any(|group| group.members().contains(&node))
 }
 
 fn tcp_listener_capacity_available(

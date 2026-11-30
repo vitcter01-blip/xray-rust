@@ -43,6 +43,8 @@ mod xudp;
 pub(crate) use carrier::direct_udp_masks;
 use carrier::StreamCarrier;
 mod freedom_udp;
+#[cfg(test)]
+mod nowa_selection_tests;
 pub(crate) use freedom_udp::FreedomUdpSocket;
 
 use xhttp::*;
@@ -2755,13 +2757,53 @@ impl OutboundSelectionOverlay {
         };
         match (selected, group.fallback_tag()) {
             (Some(node), _) => Ok(Some(node)),
-            (None, Some(tag)) => self
-                .graph
-                .node_for_tag(tag)
-                .map(Some)
-                .ok_or(CoreError::NoSupportedOutbound),
+            (None, Some(tag)) => {
+                let fallback = self
+                    .graph
+                    .node_for_tag(tag)
+                    .ok_or(CoreError::NoSupportedOutbound)?;
+                // NowaVPN: a balancer that observed every member dead would
+                // send the flow to its blackhole fallback, a certain drop.
+                // A try through the member that failed longest ago is
+                // better. Rules that route to the blackhole stay as they are.
+                let blackhole = self
+                    .graph
+                    .node(fallback)
+                    .is_some_and(|node| node.kind() == OutboundNodeKind::Blackhole);
+                if blackhole {
+                    if let Some(node) = self.select_last_resort(group) {
+                        return Ok(Some(node));
+                    }
+                }
+                Ok(Some(fallback))
+            }
             (None, None) => Ok(None),
         }
+    }
+
+    /// The member to try when every member is observed dead: one not yet
+    /// observed dead first, then the one whose last failure is oldest, then
+    /// the first in order. `None` only without a member to try.
+    fn select_last_resort(&self, group: &OutboundSelectorGroup) -> Option<OutboundNodeId> {
+        group
+            .members()
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, node)| !is_retry_excluded(*node))
+            .filter_map(|(index, node)| {
+                let health = self.health_state(node)?;
+                let unhealthy = OutboundHealthState::from_u8(health.state.load(Ordering::Acquire))
+                    == OutboundHealthState::Unhealthy;
+                let last_failure_ms = if health.consecutive_failures.load(Ordering::Acquire) > 0 {
+                    health.last_try_unix_ms.load(Ordering::Acquire)
+                } else {
+                    0
+                };
+                Some(((unhealthy, last_failure_ms, index), node))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, node)| node)
     }
 
     fn group_for_tag(&self, group_tag: &str) -> Result<(usize, &OutboundSelectorGroup), CoreError> {
@@ -2833,7 +2875,9 @@ impl OutboundSelectionOverlay {
     /// without one keeps every member, the unhealthy ones too, and never
     /// leaves its members for the default outbound.
     fn is_candidate(&self, group: &OutboundSelectorGroup, node: OutboundNodeId) -> bool {
-        group.fallback_tag().is_none() || self.is_eligible(node)
+        // NowaVPN: a member a flow of this task already failed to open
+        // through is passed over, so a retried open takes the next one.
+        !is_retry_excluded(node) && (group.fallback_tag().is_none() || self.is_eligible(node))
     }
 
     fn select_random_eligible(&self, group: &OutboundSelectorGroup) -> Option<OutboundNodeId> {
@@ -2882,6 +2926,7 @@ impl OutboundSelectionOverlay {
             .members()
             .iter()
             .copied()
+            .filter(|node| !is_retry_excluded(*node))
             .filter_map(|node| {
                 let health = self.health_state(node)?;
                 (OutboundHealthState::from_u8(health.state.load(Ordering::Acquire))
@@ -2905,6 +2950,7 @@ impl OutboundSelectionOverlay {
             .iter()
             .copied()
             .enumerate()
+            .filter(|(_, node)| !is_retry_excluded(*node))
             .filter_map(|(member_index, node)| {
                 let health = self.health_state(node)?;
                 if OutboundHealthState::from_u8(health.state.load(Ordering::Acquire))
@@ -4032,6 +4078,26 @@ impl OutboundRouter {
             },
         }
     }
+}
+
+tokio::task_local! {
+    /// NowaVPN: the leaves a TUN flow failed to open through, while it
+    /// selects an outbound to retry through.
+    static RETRY_EXCLUDED: Vec<OutboundNodeId>;
+}
+
+/// Runs `future` with balancers passing over `excluded`.
+pub(crate) async fn with_retry_excluded<F: Future>(
+    excluded: Vec<OutboundNodeId>,
+    future: F,
+) -> F::Output {
+    RETRY_EXCLUDED.scope(excluded, future).await
+}
+
+fn is_retry_excluded(node: OutboundNodeId) -> bool {
+    RETRY_EXCLUDED
+        .try_with(|excluded| excluded.contains(&node))
+        .unwrap_or(false)
 }
 
 /// How many loopback outbounds one connection may pass in a row.

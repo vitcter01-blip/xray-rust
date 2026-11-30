@@ -731,6 +731,15 @@ impl TunEndpoint {
         self.tcp_open_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// NowaVPN: counts an open whose duration is not collected, so that
+    /// `tcp_open_events` counts every open; its durations stay zero.
+    pub fn record_tcp_open_untimed(&self, is_tcp443: bool) {
+        self.tcp_open_events.fetch_add(1, Ordering::Relaxed);
+        if is_tcp443 {
+            self.tcp443_open_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn record_tcp_open_timing(&self, duration_ms: u64, is_tcp443: bool) {
         record_duration_ms(
             &self.tcp_open_events,

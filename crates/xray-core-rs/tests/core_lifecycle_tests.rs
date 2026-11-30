@@ -295,6 +295,23 @@ async fn core_applies_throughput_tun_queue_profile() {
     assert_eq!(stats.outbound_queue_depth, 8192);
 }
 
+/// NowaVPN: the phone profile takes bursts of 2048 packets from the TUN.
+#[tokio::test]
+async fn core_applies_mobile_tun_queue_profile() {
+    let core = Core::with_runtime_dependencies_and_tun_options(
+        tun_runtime_config(),
+        Arc::new(SystemDnsResolver),
+        Arc::new(TransportDialer::system().unwrap()),
+        TunRuntimeOptions::with_profile(TunRuntimeProfile::Mobile),
+    )
+    .unwrap();
+
+    let stats = core.tun().stats().await;
+
+    assert_eq!(stats.inbound_queue_depth, 2048);
+    assert_eq!(stats.outbound_queue_depth, 4096);
+}
+
 #[tokio::test]
 async fn core_applies_mobile_plus_tun_queue_profile() {
     let core = Core::with_runtime_dependencies_and_tun_options(

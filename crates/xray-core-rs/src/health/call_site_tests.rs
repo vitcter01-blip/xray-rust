@@ -292,3 +292,113 @@ fn checksum(chunks: &[&[u8]]) -> u16 {
     }
     !(sum as u16)
 }
+
+// NowaVPN: a TUN TCP open that a balancer member's server refused is tried
+// again through the balancer's next member.
+
+/// A SOCKS5 server that grants every IPv4 `CONNECT` and then holds the
+/// connection; each request it granted sends `()` on the returned channel.
+async fn granting_socks_server() -> (
+    u16,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (granted_tx, granted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let granted_tx = granted_tx.clone();
+            tokio::spawn(async move {
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).await?;
+                stream.write_all(&[5, 0]).await?;
+                let mut request = [0; 10];
+                stream.read_exact(&mut request).await?;
+                stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                stream.flush().await?;
+                let _ = granted_tx.send(());
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).await?;
+                Ok::<_, std::io::Error>(())
+            });
+        }
+    });
+    (port, granted_rx, server)
+}
+
+/// A core whose TUN routes TCP by `rule` to a `roundRobin` balancer over
+/// `proxy-a`, which refuses, then `proxy-b`, which grants.
+async fn retry_core(rule: Value, granting_port: u16) -> Core {
+    let config = parse(&json!({
+        "inbounds": [{"tag": "tun-in", "protocol": "tun"}],
+        "outbounds": [
+            socks("proxy-a", "127.0.0.1", closed_port().await),
+            socks("proxy-b", "127.0.0.1", granting_port),
+            {"tag": "block", "protocol": "blackhole"},
+        ],
+        "routing": {
+            "balancers": [{"tag": "auto", "selector": ["proxy-"],
+                "strategy": {"type": "roundRobin"}}],
+            "rules": [rule],
+        },
+        "policy": {"levels": {"0": {"handshake": 1}}},
+    }));
+    let mut core = Core::new(config).expect("build core");
+    core.start().await.expect("start core");
+    core
+}
+
+#[tokio::test]
+async fn tun_tcp_open_refused_by_a_balancer_member_opens_through_the_next() {
+    let (port, mut granted, server) = granting_socks_server().await;
+    let mut core = retry_core(
+        json!({"type": "field", "network": "tcp", "balancerTag": "auto"}),
+        port,
+    )
+    .await;
+    core.tun()
+        .push_inbound(tcp_syn(41_001))
+        .await
+        .expect("TUN takes the SYN");
+    tokio::time::timeout(Duration::from_secs(4), granted.recv())
+        .await
+        .expect("the open is retried through proxy-b")
+        .expect("server runs");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while core.tun().stats().await.tcp_open_events == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an open is counted without timings");
+    let stats = core.tun().stats().await;
+    assert_eq!(stats.tcp_open_errors, 0, "the retry hides the refusal");
+    assert_eq!(stats.tcp_open_events, 1);
+    core.stop().await.expect("stop core");
+    server.abort();
+}
+
+#[tokio::test]
+async fn tun_tcp_open_routed_to_an_outbound_by_its_tag_is_not_retried() {
+    let (port, mut granted, server) = granting_socks_server().await;
+    let mut core = retry_core(
+        json!({"type": "field", "network": "tcp", "outboundTag": "proxy-a"}),
+        port,
+    )
+    .await;
+    core.tun()
+        .push_inbound(tcp_syn(41_002))
+        .await
+        .expect("TUN takes the SYN");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while core.tun().stats().await.tcp_open_errors == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the refused open fails");
+    assert!(granted.try_recv().is_err(), "a rule's outbound is not replaced");
+    core.stop().await.expect("stop core");
+    server.abort();
+}
