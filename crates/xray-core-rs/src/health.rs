@@ -42,6 +42,10 @@ const FAILURE_REPROBE_COOLDOWN: Duration = Duration::from_secs(10);
 /// Nowa fork: the least time between two full probes that failures of real
 /// traffic bring under `probeScope: "active"`.
 const FULL_PROBE_DIAL_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
+/// Nowa6: the queued pings (full probes, pings held back or cancelled) in
+/// flight at once, so that the scheduled pings of the subjects in use always
+/// find a free slot.
+const MAX_CONCURRENT_QUEUED_PROBES: usize = MAX_CONCURRENT_HEALTH_PROBES / 2;
 
 /// How long after its last pass finished a balancer with no healthy observed
 /// member may have all of them probed again for a failure. Doubled after each
@@ -137,20 +141,20 @@ impl FailureReports {
         }
     }
 
-    fn watch(&self, index: usize, watched: bool) {
+    pub(crate) fn watch(&self, index: usize, watched: bool) {
         if let Some(slot) = self.slots.get(index) {
             slot.pending.store(false, Ordering::Release);
             slot.watched.store(watched, Ordering::Release);
         }
     }
 
-    fn is_pending(&self, index: usize) -> bool {
+    pub(crate) fn is_pending(&self, index: usize) -> bool {
         self.slots
             .get(index)
             .is_some_and(|slot| slot.pending.load(Ordering::Acquire))
     }
 
-    fn clear(&self, index: usize) {
+    pub(crate) fn clear(&self, index: usize) {
         if let Some(slot) = self.slots.get(index) {
             slot.pending.store(false, Ordering::Release);
         }
@@ -287,9 +291,14 @@ pub(crate) struct BurstObservatoryRuntime {
     selection: Arc<OutboundSelectionOverlay>,
     probes: BurstProbes,
     network_changes: watch::Receiver<u64>,
-    /// Nowa fork: when each subject was last pinged, for the cooldown of the
-    /// pings that failures of real traffic bring.
+    /// Nowa fork: when each subject's last ping that came back with a sample
+    /// was sent, for the cooldown of the pings that failures of real traffic
+    /// bring and for the freshness the full probes skip.
     last_ping: HashMap<OutboundNodeId, tokio::time::Instant>,
+    /// Nowa6: the pings of the round under way not yet back: when sent and
+    /// why. A ping the end of a round cancels never reaches `last_ping`, so
+    /// it does not count as fresh; one that was queued is queued again.
+    in_flight: HashMap<OutboundNodeId, (tokio::time::Instant, PingSource)>,
     reprobe_cooldown: Duration,
     /// Nowa fork: `probeScope` and its full probes.
     scope: BurstProbeScope,
@@ -301,14 +310,27 @@ pub(crate) struct BurstObservatoryRuntime {
 struct FullProbeState {
     next: Option<tokio::time::Instant>,
     last: Option<tokio::time::Instant>,
-    /// Subjects, by index, still to ping in the full probe under way.
+    /// Subjects, by index, still to ping: the full probe under way, subjects
+    /// a balancer took up again, and pings the connectivity gate held back
+    /// or the end of a round cancelled. An entry leaves when its ping is
+    /// sent.
     queue: VecDeque<usize>,
-    dial_error_cooldown: Duration,
+    /// Tests set the least time between two full probes for dial errors;
+    /// otherwise see [`BurstObservatoryRuntime::dial_error_cooldown`].
+    dial_error_cooldown: Option<Duration>,
     /// Scheduled pings of the round left out, subjects pinged as active.
     skipped: u64,
     active: HashSet<usize>,
-    /// Subjects whose kick ping, which every subject gets, is still due.
-    kick_pending: HashSet<usize>,
+}
+
+/// Nowa6: what sent a ping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PingSource {
+    Scheduled,
+    /// A failure of real traffic through the subject.
+    Reported,
+    /// The queue of [`FullProbeState`].
+    Queued,
 }
 
 /// Why every subject is pinged.
@@ -347,12 +369,10 @@ impl BurstObservatoryRuntime {
         Self {
             ping: Arc::new(ping),
             last_ping: HashMap::new(),
+            in_flight: HashMap::new(),
             reprobe_cooldown: FAILURE_REPROBE_COOLDOWN,
             scope: BurstProbeScope::default(),
-            full_probe: FullProbeState {
-                dial_error_cooldown: FULL_PROBE_DIAL_ERROR_COOLDOWN,
-                ..FullProbeState::default()
-            },
+            full_probe: FullProbeState::default(),
             nodes,
             selection,
             network_changes: transport_dialer.network_changes().observe(),
@@ -371,6 +391,7 @@ impl Drop for BurstObservatoryRuntime {
         for node in &self.nodes {
             if let Some(slot) = self.selection.leaf_index(*node) {
                 self.selection.failure_reports().watch(slot, false);
+                self.selection.activations().watch(slot, false);
             }
         }
     }
@@ -385,7 +406,22 @@ impl BurstObservatoryRuntime {
 
     /// Nowa fork: `probeScope`, `fullProbeInterval` and
     /// `fullProbeOnDialError`.
-    pub(crate) fn with_scope(mut self, scope: BurstProbeScope) -> Self {
+    pub(crate) fn with_scope(mut self, mut scope: BurstProbeScope) -> Self {
+        if scope.active_only {
+            // Nowa6: idle subjects must keep two valid samples, so a full
+            // probe at least once per sampling period, half the life of a
+            // sample, however short the period is.
+            let period = self.ping.sampling_period();
+            if scope.full_probe_interval.is_zero() || scope.full_probe_interval > period {
+                scope.full_probe_interval = period;
+            }
+            self.selection.distrust_failed_idle(period);
+            for node in &self.nodes {
+                if let Some(slot) = self.selection.leaf_index(*node) {
+                    self.selection.activations().watch(slot, true);
+                }
+            }
+        }
         self.scope = scope;
         if scope.active_only {
             self.selection.log_debug(|| {
@@ -402,16 +438,108 @@ impl BurstObservatoryRuntime {
 
     #[cfg(test)]
     fn with_full_probe_dial_error_cooldown(mut self, cooldown: Duration) -> Self {
-        self.full_probe.dial_error_cooldown = cooldown;
+        self.full_probe.dial_error_cooldown = Some(cooldown);
         self
+    }
+
+    /// Nowa6: the least time between two full probes that dial errors
+    /// bring: never more often than `probeScope: "all"` pings a subject,
+    /// once per `interval` on average, so at most once per two intervals,
+    /// and at most every [`FULL_PROBE_DIAL_ERROR_COOLDOWN`].
+    fn dial_error_cooldown(&self) -> Duration {
+        self.full_probe.dial_error_cooldown.unwrap_or_else(|| {
+            FULL_PROBE_DIAL_ERROR_COOLDOWN.max(self.ping.interval.saturating_mul(2))
+        })
+    }
+
+    /// When `node`'s latest ping was sent: one in flight, else the latest
+    /// that came back with a sample.
+    fn pinged_at(&self, node: OutboundNodeId) -> Option<tokio::time::Instant> {
+        self.in_flight
+            .get(&node)
+            .map(|(sent, _)| *sent)
+            .or_else(|| self.last_ping.get(&node).copied())
+    }
+
+    fn spawn_ping(
+        &mut self,
+        tasks: &mut JoinSet<(OutboundNodeId, PingRole, BurstSample)>,
+        node: OutboundNodeId,
+        role: PingRole,
+        source: PingSource,
+        now: tokio::time::Instant,
+    ) {
+        self.in_flight.insert(node, (now, source));
+        let probes = self.probes.clone();
+        let ping = Arc::clone(&self.ping);
+        tasks.spawn(async move { (node, role, burst_ping(&probes, &ping, node).await) });
+    }
+
+    fn queued_in_flight(&self) -> usize {
+        self.in_flight
+            .values()
+            .filter(|(_, source)| *source == PingSource::Queued)
+            .count()
+    }
+
+    /// Puts `node` first in the queue, once.
+    fn queue_front(&mut self, node: OutboundNodeId) {
+        let Some(subject) = self.nodes.iter().position(|candidate| *candidate == node) else {
+            return;
+        };
+        self.full_probe.queue.retain(|queued| *queued != subject);
+        self.full_probe.queue.push_front(subject);
+    }
+
+    /// Nowa6: the pings the end of the last round cancelled, other than its
+    /// scheduled ones (which Xray-core drops too), are queued again.
+    fn requeue_cancelled(&mut self) {
+        let cancelled = std::mem::take(&mut self.in_flight);
+        for (node, (_, source)) in cancelled {
+            if source != PingSource::Scheduled {
+                self.queue_front(node);
+            }
+        }
+    }
+
+    /// Nowa6: a balancer took up subjects that were idle. Their window holds
+    /// what a full probe found long ago, so each is pinged at once, first in
+    /// the queue, unless it was pinged within the reprobe cooldown.
+    fn take_activations(&mut self, now: tokio::time::Instant) -> usize {
+        let mut queued = 0;
+        for subject in 0..self.nodes.len() {
+            let node = self.nodes[subject];
+            let Some(slot) = self.selection.leaf_index(node) else {
+                continue;
+            };
+            if !self.selection.activations().is_pending(slot) {
+                continue;
+            }
+            self.selection.activations().clear(slot);
+            if self
+                .pinged_at(node)
+                .is_some_and(|sent| now.saturating_duration_since(sent) < self.reprobe_cooldown)
+            {
+                continue;
+            }
+            self.queue_front(node);
+            queued += 1;
+        }
+        if queued > 0 {
+            self.selection
+                .log_debug(|| format!("Debug probeScope activated subjects={queued}"));
+        }
+        queued
     }
 
     /// Nowa fork. Under `probeScope: "active"` a scheduled ping goes only to
     /// a subject some balancer picked within the last sampling period: the
     /// outbounds in use are watched as closely as before, and the others are
-    /// pinged by the full probes alone. Without it every ping goes.
-    fn scheduled_ping_wanted(&mut self, subject: usize) -> bool {
-        if !self.scope.active_only || self.full_probe.kick_pending.remove(&subject) {
+    /// pinged by the full probes alone. Without it every ping goes, and so
+    /// does every kick ping (marked as such in the schedule, so that a
+    /// sampling ping that falls before it cannot take its place).
+    fn scheduled_ping_wanted(&mut self, subject: usize, kick: bool) -> bool {
+        if !self.scope.active_only || kick {
             return true;
         }
         let active = self
@@ -442,9 +570,8 @@ impl BurstObservatoryRuntime {
             if except.contains(node)
                 || self.full_probe.queue.contains(&subject)
                 || self
-                    .last_ping
-                    .get(node)
-                    .is_some_and(|last| now.saturating_duration_since(*last) < fresh)
+                    .pinged_at(*node)
+                    .is_some_and(|last| now.saturating_duration_since(last) < fresh)
             {
                 continue;
             }
@@ -475,9 +602,12 @@ impl BurstObservatoryRuntime {
         if !self.scope.active_only || !self.scope.full_probe_on_dial_error || reported.is_empty() {
             return;
         }
-        if self.full_probe.last.is_some_and(|last| {
-            now.saturating_duration_since(last) < self.full_probe.dial_error_cooldown
-        }) {
+        let cooldown = self.dial_error_cooldown();
+        if self
+            .full_probe
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
+        {
             return;
         }
         self.start_full_probe(FullProbeReason::DialError, now, reported);
@@ -546,9 +676,8 @@ impl BurstObservatoryRuntime {
                 continue;
             }
             let ready = self
-                .last_ping
-                .get(node)
-                .map(|last| *last + self.reprobe_cooldown);
+                .pinged_at(*node)
+                .map(|last| last + self.reprobe_cooldown);
             match ready {
                 Some(ready) if ready > now => {
                     next = Some(next.map_or(ready, |next| next.min(ready)));
@@ -578,6 +707,9 @@ struct ScheduledPing {
     offset: Duration,
     /// Index into the runtime's subjects.
     subject: usize,
+    /// Nowa6: the kick's ping of the subject, which `probeScope: "active"`
+    /// sends whether the subject is in use or not.
+    kick: bool,
 }
 
 /// One period of pings in firing order: `sampling` per subject, each at a
@@ -598,12 +730,14 @@ fn burst_schedule(
             Some(BurstKick::Start) => schedule.push(ScheduledPing {
                 offset: Duration::ZERO,
                 subject,
+                kick: true,
             }),
             Some(BurstKick::NetworkChange) => {
                 let jitter = rng.gen_range(0..=BURST_NETWORK_REPROBE_JITTER.as_millis() as u64);
                 schedule.push(ScheduledPing {
                     offset: BURST_NETWORK_SETTLE + Duration::from_millis(jitter),
                     subject,
+                    kick: true,
                 });
             }
             None => {}
@@ -612,6 +746,7 @@ fn burst_schedule(
             schedule.push(ScheduledPing {
                 offset: Duration::from_nanos(rng.gen_range(0..period_nanos)),
                 subject,
+                kick: false,
             });
         }
     }
@@ -659,6 +794,16 @@ impl ConnectivityGate {
         }
         pause.canary_in_flight = true;
         Some(PingRole::Canary)
+    }
+
+    /// Nowa6: when a ping may be admitted, as of `now`: `None` while the
+    /// canary is out.
+    fn next_admit(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        match &self.pause {
+            None => Some(now),
+            Some(pause) if pause.canary_in_flight => None,
+            Some(pause) => Some(pause.next_canary.max(now)),
+        }
     }
 
     /// A ping and the connectivity check after it both failed. `longest` is
@@ -718,6 +863,11 @@ pub(crate) async fn run_burst_observatory(
             BurstRoundEnd::Shutdown => return,
             BurstRoundEnd::Elapsed => {}
             BurstRoundEnd::NetworkChanged => {
+                // Nowa6: the kick pings every subject; nothing queued on the
+                // old network is wanted any more. (The epoch also drops the
+                // pins of sticky balancers.)
+                runtime.in_flight.clear();
+                runtime.full_probe.queue.clear();
                 runtime.selection.start_health_epoch();
                 gate = ConnectivityGate::default();
                 kick = Some(BurstKick::NetworkChange);
@@ -748,6 +898,7 @@ async fn run_burst_round(
     let mut next = 0;
     // The previous round's canary, if any, was dropped with its tasks.
     gate.canary_lost();
+    runtime.requeue_cancelled();
     runtime
         .selection
         .expire_health_samples(std::time::Instant::now());
@@ -761,17 +912,19 @@ async fn run_burst_round(
         let now = tokio::time::Instant::now();
         runtime.full_probe.last = Some(now);
         runtime.full_probe.next = Some(now + runtime.scope.full_probe_interval);
-        runtime.full_probe.kick_pending = if kick.is_some() {
-            (0..runtime.nodes.len()).collect()
-        } else {
-            HashSet::new()
-        };
     }
 
     loop {
         let due = schedule.get(next).map(|ping| started + ping.offset);
         let full_due = runtime.full_probe_due();
-        let full_queued = !runtime.full_probe.queue.is_empty();
+        let queued_admit = if runtime.full_probe.queue.is_empty()
+            || tasks.len() >= MAX_CONCURRENT_HEALTH_PROBES
+            || runtime.queued_in_flight() >= MAX_CONCURRENT_QUEUED_PROBES
+        {
+            None
+        } else {
+            gate.next_admit(tokio::time::Instant::now())
+        };
         tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown) => return BurstRoundEnd::Shutdown,
@@ -791,24 +944,34 @@ async fn run_burst_round(
                 let (reported, later) = runtime.take_reported(now);
                 reported_due = later;
                 for node in reported {
-                    let Some(role) = gate.admit(now) else {
-                        continue;
-                    };
-                    runtime.last_ping.insert(node, now);
-                    let probes = runtime.probes.clone();
-                    let ping = Arc::clone(&runtime.ping);
-                    tasks.spawn(async move { (node, role, burst_ping(&probes, &ping, node).await) });
+                    match gate.admit(now) {
+                        Some(role) => {
+                            runtime.spawn_ping(&mut tasks, node, role, PingSource::Reported, now);
+                        }
+                        // Nowa6: held back, not lost: sent once admitted.
+                        None => runtime.queue_front(node),
+                    }
                 }
+            }
+            () = runtime.selection.activations().notified(), if runtime.scope.active_only => {
+                runtime.take_activations(tokio::time::Instant::now());
             }
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
                 let Ok((node, role, sample)) = joined else {
                     gate.canary_lost();
                     continue;
                 };
+                let flight = runtime.in_flight.remove(&node);
+                let sent = flight.map(|(sent, _)| sent);
                 let outcome = match sample {
                     BurstSample::Rtt(delay) => Ok(delay),
                     BurstSample::Failed(failure) => Err(failure),
                     BurstSample::NetworkDown => {
+                        // Nowa6: a queued or reported ping that met a dead
+                        // network is no sample: it waits for the network.
+                        if flight.is_some_and(|(_, source)| source != PingSource::Scheduled) {
+                            runtime.queue_front(node);
+                        }
                         gate.network_down(
                             role,
                             tokio::time::Instant::now(),
@@ -822,40 +985,43 @@ async fn run_burst_round(
                 };
                 gate.network_up();
                 runtime
+                    .last_ping
+                    .insert(node, sent.unwrap_or_else(tokio::time::Instant::now));
+                runtime
                     .selection
                     .record_health_probe(node, outcome, unix_ms_now(), std::time::Instant::now());
             }
             () = sleep_until_due(full_due), if full_due.is_some() => {
                 runtime.start_full_probe(FullProbeReason::Interval, tokio::time::Instant::now(), &[]);
             }
-            () = std::future::ready(()), if full_queued && tasks.len() < MAX_CONCURRENT_HEALTH_PROBES => {
-                let Some(subject) = runtime.full_probe.queue.pop_front() else {
+            () = sleep_until_due(due), if due.is_some() && tasks.len() < MAX_CONCURRENT_HEALTH_PROBES => {
+                let ScheduledPing { subject, kick, .. } = schedule[next];
+                next += 1;
+                if !runtime.scheduled_ping_wanted(subject, kick) {
                     continue;
-                };
+                }
                 let now = tokio::time::Instant::now();
                 let Some(role) = gate.admit(now) else {
                     continue;
                 };
                 let node = runtime.nodes[subject];
-                runtime.last_ping.insert(node, now);
-                let probes = runtime.probes.clone();
-                let ping = Arc::clone(&runtime.ping);
-                tasks.spawn(async move { (node, role, burst_ping(&probes, &ping, node).await) });
+                runtime.spawn_ping(&mut tasks, node, role, PingSource::Scheduled, now);
             }
-            () = sleep_until_due(due), if due.is_some() && tasks.len() < MAX_CONCURRENT_HEALTH_PROBES => {
-                let subject = schedule[next].subject;
-                next += 1;
-                if !runtime.scheduled_ping_wanted(subject) {
-                    continue;
-                }
-                let Some(role) = gate.admit(tokio::time::Instant::now()) else {
+            // Nowa6: after the scheduled pings, and with at most
+            // `MAX_CONCURRENT_QUEUED_PROBES` of its own in flight, so that a
+            // long queue never holds back the pings of the subjects in use.
+            // An entry leaves the queue only when the gate admits its ping.
+            () = sleep_until_due(queued_admit), if queued_admit.is_some() => {
+                let now = tokio::time::Instant::now();
+                let Some(&subject) = runtime.full_probe.queue.front() else {
                     continue;
                 };
+                let Some(role) = gate.admit(now) else {
+                    continue;
+                };
+                runtime.full_probe.queue.pop_front();
                 let node = runtime.nodes[subject];
-                runtime.last_ping.insert(node, tokio::time::Instant::now());
-                let probes = runtime.probes.clone();
-                let ping = Arc::clone(&runtime.ping);
-                tasks.spawn(async move { (node, role, burst_ping(&probes, &ping, node).await) });
+                runtime.spawn_ping(&mut tasks, node, role, PingSource::Queued, now);
             }
         }
     }

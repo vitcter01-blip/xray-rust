@@ -7,7 +7,8 @@ use crate::{
     DomainNameMode, RoutingAttributes, RoutingBalancer, RoutingBalancerStrategy, RoutingConfig,
     RoutingDomainStrategy, RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin,
     RoutingRule, RoutingRuleTarget, RoutingStickyConfig, RoutingUsers, StickyKeyPart,
-    DEFAULT_STICKY_IDLE_TIMEOUT, DEFAULT_STICKY_MAX_KEYS, MAX_STICKY_MAX_KEYS, MIN_STICKY_MAX_KEYS,
+    DEFAULT_STICKY_IDLE_TIMEOUT, DEFAULT_STICKY_MAX_KEYS, MAX_STICKY_IDLE_TIMEOUT,
+    MAX_STICKY_MAX_KEYS, MIN_STICKY_IDLE_TIMEOUT, MIN_STICKY_MAX_KEYS,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -254,7 +255,9 @@ impl Parser<'_> {
                     if seconds == 0.0 {
                         DEFAULT_STICKY_IDLE_TIMEOUT
                     } else {
-                        std::time::Duration::from_secs_f64(seconds.min(7.0 * 24.0 * 3600.0))
+                        std::time::Duration::from_secs_f64(
+                            seconds.min(MAX_STICKY_IDLE_TIMEOUT.as_secs_f64()),
+                        )
                     }
                 }
                 _ => {
@@ -268,7 +271,7 @@ impl Parser<'_> {
             Some(Value::String(raw)) if raw.is_empty() || raw == "0" => DEFAULT_STICKY_IDLE_TIMEOUT,
             Some(Value::String(raw)) => match parse_xray_duration(raw) {
                 Some(duration) if duration.is_zero() => DEFAULT_STICKY_IDLE_TIMEOUT,
-                Some(duration) => duration,
+                Some(duration) => duration.min(MAX_STICKY_IDLE_TIMEOUT),
                 None => {
                     self.error(
                         format!("{path}.idleTimeout"),
@@ -285,30 +288,56 @@ impl Parser<'_> {
                 return None;
             }
         };
+        // Nowa6: a pin that idles out sooner than a second pins nothing.
+        let idle_timeout = if idle_timeout < MIN_STICKY_IDLE_TIMEOUT {
+            self.warning(
+                format!("{path}.idleTimeout"),
+                format!("sticky idleTimeout {idle_timeout:?} is too short, using 1s"),
+            );
+            MIN_STICKY_IDLE_TIMEOUT
+        } else {
+            idle_timeout
+        };
         let max_keys = match sticky.get("maxKeys") {
             None | Some(Value::Null) => DEFAULT_STICKY_MAX_KEYS,
-            Some(value) => match value.as_u64() {
-                Some(0) => DEFAULT_STICKY_MAX_KEYS,
-                Some(count) if count < u64::from(MIN_STICKY_MAX_KEYS) => {
-                    self.warning(
-                        format!("{path}.maxKeys"),
-                        format!("sticky maxKeys {count} is too small, using {MIN_STICKY_MAX_KEYS}"),
-                    );
-                    MIN_STICKY_MAX_KEYS
+            Some(value) => {
+                // Nowa6: a whole number written as a float (`4096.0`) too.
+                let count = value.as_u64().or_else(|| {
+                    value
+                        .as_f64()
+                        .filter(|count| count.is_finite() && *count >= 0.0 && count.fract() == 0.0)
+                        .map(|count| count.min(u64::MAX as f64) as u64)
+                });
+                match count {
+                    Some(0) => DEFAULT_STICKY_MAX_KEYS,
+                    Some(count) if count < u64::from(MIN_STICKY_MAX_KEYS) => {
+                        self.warning(
+                            format!("{path}.maxKeys"),
+                            format!(
+                                "sticky maxKeys {count} is too small, using {MIN_STICKY_MAX_KEYS}"
+                            ),
+                        );
+                        MIN_STICKY_MAX_KEYS
+                    }
+                    Some(count) if count > u64::from(MAX_STICKY_MAX_KEYS) => {
+                        self.warning(
+                            format!("{path}.maxKeys"),
+                            format!(
+                                "sticky maxKeys {count} is too large, using {MAX_STICKY_MAX_KEYS}"
+                            ),
+                        );
+                        MAX_STICKY_MAX_KEYS
+                    }
+                    Some(count) => count as u32,
+                    None => {
+                        self.error(
+                            format!("{path}.maxKeys"),
+                            "sticky maxKeys must be a non-negative whole number",
+                        );
+                        return None;
+                    }
                 }
-                Some(count) if count > u64::from(MAX_STICKY_MAX_KEYS) => {
-                    self.warning(
-                        format!("{path}.maxKeys"),
-                        format!("sticky maxKeys {count} is too large, using {MAX_STICKY_MAX_KEYS}"),
-                    );
-                    MAX_STICKY_MAX_KEYS
-                }
-                Some(count) => count as u32,
-                None => {
-                    self.error(format!("{path}.maxKeys"), "sticky maxKeys must be positive");
-                    return None;
-                }
-            },
+            }
         };
         Some(RoutingStickyConfig {
             key,

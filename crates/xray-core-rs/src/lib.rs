@@ -1108,6 +1108,10 @@ impl Core {
     /// DNS-over-QUIC connections are not told or counted: they are dropped,
     /// and the next query dials on the new network.
     pub fn rebind_quic(&self) -> u64 {
+        // Nowa6: pins of sticky balancers were made on the old network.
+        // The burst observatory drops them too when it sees the change;
+        // without one this is where they go.
+        self.outbound_router.selection().clear_sticky_pins();
         self.transport_dialer.network_changes().notify()
     }
 

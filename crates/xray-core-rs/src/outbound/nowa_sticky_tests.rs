@@ -6,8 +6,11 @@ use std::time::{Duration, Instant};
 use xray_config::{parse_xray_json, StickyKeyPart};
 use xray_routing::{Network as RoutingNetwork, Target, TargetAddr as RoutingTargetAddr};
 
-use super::sticky::{StickyFlow, StickyLookup, StickyTable};
-use super::{with_retry_excluded, OutboundHealthFailure, OutboundNodeId, OutboundRouter};
+use super::sticky::{StickyFlow, StickyInstant, StickyLookup, StickyTable, STICKY_MAX_PIN_AGE};
+use super::{
+    with_retry_excluded, BurstHealthPolicy, OutboundHealthFailure, OutboundHealthState,
+    OutboundNodeId, OutboundRouter,
+};
 
 fn router(balancer: &str) -> OutboundRouter {
     let raw = format!(
@@ -219,18 +222,18 @@ fn some_node() -> OutboundNodeId {
 fn a_pin_idles_out() {
     let a = some_node();
     let mut table = StickyTable::with_limits(Duration::from_secs(60), 16);
-    let start = Instant::now();
+    let start = StickyInstant::now();
     table.pin("site", a, start);
     // Each use renews it.
-    let used = start + Duration::from_secs(50);
+    let used = start.later(Duration::from_secs(50));
     assert_eq!(table.lookup("site", used), StickyLookup::Pinned(a));
     table.pin("site", a, used);
     assert_eq!(
-        table.lookup("site", start + Duration::from_secs(100)),
+        table.lookup("site", start.later(Duration::from_secs(100))),
         StickyLookup::Pinned(a)
     );
     assert_eq!(
-        table.lookup("site", start + Duration::from_secs(111)),
+        table.lookup("site", start.later(Duration::from_secs(111))),
         StickyLookup::Absent
     );
     assert_eq!(table.len(), 0);
@@ -240,27 +243,235 @@ fn a_pin_idles_out() {
 fn a_full_table_drops_the_least_recently_used() {
     let a = some_node();
     let mut table = StickyTable::with_limits(Duration::from_secs(600), 16);
-    let start = Instant::now();
+    let start = StickyInstant::now();
     for index in 0..16u64 {
         table.pin(
             &format!("key{index}"),
             a,
-            start + Duration::from_secs(index),
+            start.later(Duration::from_secs(index)),
         );
     }
     // `key0` is used again, so `key1` is now the least recently used.
-    table.pin("key0", a, start + Duration::from_secs(20));
-    assert_eq!(table.pin("key16", a, start + Duration::from_secs(21)), 1);
+    table.pin("key0", a, start.later(Duration::from_secs(20)));
+    assert_eq!(
+        table.pin("key16", a, start.later(Duration::from_secs(21))),
+        1
+    );
     assert_eq!(table.len(), 16);
-    let now = start + Duration::from_secs(22);
+    let now = start.later(Duration::from_secs(22));
     assert_eq!(table.lookup("key1", now), StickyLookup::Absent);
     for kept in ["key0", "key2", "key15", "key16"] {
         assert_eq!(table.lookup(kept, now), StickyLookup::Pinned(a), "{kept}");
     }
     // Expired pins go first, all of them (`key2` to `key10`), before any
     // still in use.
-    let later = start + Duration::from_secs(610);
+    let later = start.later(Duration::from_secs(610));
     assert_eq!(table.pin("fresh", a, later), 9);
     assert_eq!(table.lookup("key16", later), StickyLookup::Pinned(a));
     assert_eq!(table.len(), 8);
+}
+
+/// Nowa6: `leastPing` keeps a key on its member while it lives, though
+/// another becomes faster, and moves it when it dies.
+#[test]
+fn a_least_ping_pin_holds_until_its_member_dies() {
+    let router = router(
+        r#"{"tag": "auto", "selector": ["proxy-"], "strategy": {"type": "leastPing"},
+            "fallbackTag": "direct", "sticky": {}}"#,
+    );
+    succeed(&router, "proxy-a", 10);
+    succeed(&router, "proxy-b", 50);
+    succeed(&router, "proxy-c", 80);
+    assert_eq!(pick(&router, "site.example").as_deref(), Some("proxy-a"));
+    succeed(&router, "proxy-b", 5);
+    assert_eq!(pick(&router, "site.example").as_deref(), Some("proxy-a"));
+    // A new key takes the fastest.
+    assert_eq!(pick(&router, "other.example").as_deref(), Some("proxy-b"));
+    fail(&router, "proxy-a");
+    assert_eq!(pick(&router, "site.example").as_deref(), Some("proxy-b"));
+}
+
+/// Nowa6: a pinned `leastLoad` member that exceeds `maxRTT` loses its keys,
+/// as the strategy would not pick it.
+#[test]
+fn a_least_load_pin_obeys_max_rtt() {
+    let router = router(
+        r#"{"tag": "auto", "selector": ["proxy-"], "strategy": {"type": "leastLoad",
+            "settings": {"expected": 3, "maxRTT": "100ms"}}, "fallbackTag": "direct",
+            "sticky": {}}"#,
+    );
+    for tag in ["proxy-a", "proxy-b", "proxy-c"] {
+        succeed(&router, tag, 50);
+    }
+    let first = pick(&router, "site.example").unwrap();
+    assert_eq!(
+        pick(&router, "site.example").as_deref(),
+        Some(first.as_str())
+    );
+    // Healthy, but slower than `maxRTT` now.
+    succeed(&router, &first, 400);
+    assert_eq!(
+        router.selection().health_state_of(node(&router, &first)),
+        OutboundHealthState::Healthy
+    );
+    let moved = pick(&router, "site.example").unwrap();
+    assert_ne!(moved, first);
+    assert_ne!(moved, "direct");
+}
+
+/// Nowa6: the device changing network drops every pin.
+#[test]
+fn pins_go_when_the_network_changes() {
+    let router = router(STICKY_ROUND_ROBIN);
+    assert_eq!(pick(&router, "one.example").as_deref(), Some("proxy-a"));
+    assert_eq!(pick(&router, "two.example").as_deref(), Some("proxy-b"));
+    assert_eq!(router.selection().sticky_pins("auto"), 2);
+    router.selection().start_health_epoch();
+    assert_eq!(router.selection().sticky_pins("auto"), 0);
+    // Picked anew: round robin goes on from where it was.
+    assert_eq!(pick(&router, "one.example").as_deref(), Some("proxy-c"));
+    assert_eq!(router.selection().clear_sticky_pins(), 1);
+}
+
+/// Nowa6: a pin ends `STICKY_MAX_PIN_AGE` after it was made, however often
+/// it is used; moving it to another member starts its age again.
+#[test]
+fn a_pin_ends_at_its_max_age_though_used() {
+    let a = some_node();
+    let b = OutboundNodeId {
+        graph_identity: 1,
+        index: 1,
+    };
+    let mut table = StickyTable::with_limits(Duration::from_secs(600), 16);
+    let start = StickyInstant::now();
+    table.pin("site", a, start);
+    table.pin("moved", a, start);
+    let mut minute = 0;
+    while minute < 30 {
+        let now = start.later(Duration::from_secs(minute * 60));
+        assert_eq!(
+            table.lookup("site", now),
+            StickyLookup::Pinned(a),
+            "{minute}"
+        );
+        table.pin("site", a, now);
+        if minute == 20 {
+            table.pin("moved", b, now);
+        } else if let StickyLookup::Pinned(node) = table.lookup("moved", now) {
+            table.pin("moved", node, now);
+        }
+        minute += 5;
+    }
+    let end = start.later(STICKY_MAX_PIN_AGE);
+    assert_eq!(table.lookup("site", end), StickyLookup::Absent);
+    assert_eq!(table.lookup("moved", end), StickyLookup::Pinned(b));
+    // A table with a shorter age, for the age alone.
+    let mut short =
+        StickyTable::with_limits(Duration::from_secs(600), 16).with_max_age(Duration::from_secs(5));
+    short.pin("site", a, start);
+    short.pin("site", a, start.later(Duration::from_secs(4)));
+    assert_eq!(
+        short.lookup("site", start.later(Duration::from_secs(5))),
+        StickyLookup::Absent
+    );
+}
+
+/// Nowa6: `Instant` on Apple platforms stops while the device sleeps; the
+/// wall clock counts that time, and a pin idles out across it.
+#[test]
+fn a_pin_idles_out_across_sleep() {
+    let a = some_node();
+    let mut table = StickyTable::with_limits(Duration::from_secs(600), 16);
+    let start = StickyInstant::now();
+    table.pin("site", a, start);
+    assert_eq!(
+        table.lookup("site", start.after_sleep(Duration::from_secs(300))),
+        StickyLookup::Pinned(a)
+    );
+    assert_eq!(
+        table.lookup("site", start.after_sleep(Duration::from_secs(601))),
+        StickyLookup::Absent
+    );
+}
+
+fn burst_router(balancer: &str, distrust_idle: bool) -> OutboundRouter {
+    let router = router(balancer);
+    router.selection().use_burst_health(BurstHealthPolicy {
+        sampling: 4,
+        validity: Duration::from_secs(3_600),
+    });
+    if distrust_idle {
+        router
+            .selection()
+            .distrust_failed_idle(Duration::from_secs(60));
+    }
+    router
+}
+
+const LEAST_PING_TO_DIRECT: &str = r#"{"tag": "auto", "selector": ["proxy-"],
+    "strategy": {"type": "leastPing"}, "fallbackTag": "direct"}"#;
+
+/// Nowa6: under `probeScope: "active"` an idle subject whose latest probe
+/// failed is not picked, though its window still holds a success; the
+/// window alone (`probeScope: "all"`) still trusts it.
+#[test]
+fn an_idle_member_whose_latest_probe_failed_is_not_trusted() {
+    for distrust_idle in [true, false] {
+        let router = burst_router(LEAST_PING_TO_DIRECT, distrust_idle);
+        succeed(&router, "proxy-a", 10);
+        succeed(&router, "proxy-b", 50);
+        assert_eq!(pick(&router, "site.example").as_deref(), Some("proxy-a"));
+        // `proxy-c` never answered; `proxy-b`, idle, fails its full probe.
+        fail(&router, "proxy-c");
+        fail(&router, "proxy-b");
+        assert_eq!(
+            router.selection().health_state_of(node(&router, "proxy-b")),
+            OutboundHealthState::Healthy,
+            "the window still holds a success"
+        );
+        // `proxy-a`, in use, dies: every sample of its window fails.
+        for _ in 0..4 {
+            fail(&router, "proxy-a");
+        }
+        let picked = pick(&router, "site.example");
+        if distrust_idle {
+            assert_eq!(picked.as_deref(), Some("direct"));
+            // Its next probe answers: it is trusted again.
+            succeed(&router, "proxy-b", 50);
+            assert_eq!(pick(&router, "site.example").as_deref(), Some("proxy-b"));
+        } else {
+            assert_eq!(picked.as_deref(), Some("proxy-b"));
+        }
+    }
+}
+
+/// Nowa6: a member in use keeps Xray-core's judgement, one failed probe
+/// among successes included.
+#[test]
+fn a_member_in_use_survives_one_failed_probe() {
+    let router = burst_router(LEAST_PING_TO_DIRECT, true);
+    succeed(&router, "proxy-a", 10);
+    assert_eq!(pick(&router, "site.example").as_deref(), Some("proxy-a"));
+    fail(&router, "proxy-a");
+    assert_eq!(pick(&router, "site.example").as_deref(), Some("proxy-a"));
+}
+
+/// Nowa6: a subject picked after it was idle is reported for a prompt
+/// probe; picks while it stays in use are not.
+#[test]
+fn a_member_taken_up_again_is_reported_for_a_probe() {
+    let router = burst_router(LEAST_PING_TO_DIRECT, true);
+    let selection = router.selection();
+    let slots = ["proxy-a", "proxy-b"].map(|tag| selection.leaf_index(node(&router, tag)).unwrap());
+    for slot in slots {
+        selection.activations().watch(slot, true);
+    }
+    succeed(&router, "proxy-a", 10);
+    succeed(&router, "proxy-b", 50);
+    assert_eq!(pick(&router, "site.example").as_deref(), Some("proxy-a"));
+    assert!(selection.activations().is_pending(slots[0]));
+    assert!(!selection.activations().is_pending(slots[1]));
+    selection.activations().clear(slots[0]);
+    assert_eq!(pick(&router, "other.example").as_deref(), Some("proxy-a"));
+    assert!(!selection.activations().is_pending(slots[0]));
 }

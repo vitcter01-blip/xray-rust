@@ -49,7 +49,7 @@ mod nowa_selection_tests;
 mod nowa_sticky_tests;
 pub(crate) mod sticky;
 pub(crate) use freedom_udp::FreedomUdpSocket;
-use sticky::{StickyFlow, StickyLookup, StickyTable};
+use sticky::{StickyFlow, StickyInstant, StickyLookup, StickyTable};
 
 use xhttp::*;
 
@@ -2412,6 +2412,15 @@ pub struct OutboundSelectionOverlay {
     logger: Mutex<crate::runtime_log::RuntimeLogger>,
     sticky_moves: crate::runtime_log::LogThrottle,
     sticky_resets: crate::runtime_log::LogThrottle,
+    /// Nowa6: under `probeScope: "active"`, the sampling period in
+    /// milliseconds (zero when off). A subject no balancer picked within it
+    /// whose latest probe failed is not picked, though its window still
+    /// holds a success: idle subjects are probed seldom, so their window is
+    /// mostly old.
+    distrust_idle_failures_ms: AtomicU64,
+    /// Nowa6: subjects a balancer picked after they were idle, for the
+    /// burst observatory to probe at once.
+    activations: crate::health::FailureReports,
 }
 
 impl OutboundSelectionOverlay {
@@ -2428,6 +2437,7 @@ impl OutboundSelectionOverlay {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let failure_reports = crate::health::FailureReports::new(graph.leaf_count);
+        let activations = crate::health::FailureReports::new(graph.leaf_count);
         let sticky = graph
             .selector_groups()
             .iter()
@@ -2452,6 +2462,8 @@ impl OutboundSelectionOverlay {
             logger: Mutex::new(crate::runtime_log::RuntimeLogger::disabled()),
             sticky_moves: crate::runtime_log::LogThrottle::new(STICKY_LOG_INTERVAL),
             sticky_resets: crate::runtime_log::LogThrottle::new(STICKY_LOG_INTERVAL),
+            distrust_idle_failures_ms: AtomicU64::new(0),
+            activations,
         }
     }
 
@@ -2575,6 +2587,9 @@ impl OutboundSelectionOverlay {
     /// and that probe's sample replaces them.
     pub(crate) fn start_health_epoch(&self) {
         self.health_epoch.fetch_add(1, Ordering::AcqRel);
+        // Nowa6: a member picked on the old network is no better on the
+        // new one than any other.
+        self.clear_sticky_pins();
     }
 
     /// Records a successful probe of the scheduled round: in the health
@@ -2801,7 +2816,7 @@ impl OutboundSelectionOverlay {
             .and(group.sticky.as_ref())
             .and_then(|config| flow.key(&config.key));
         if let (Some(table), Some(key)) = (sticky, sticky_key.as_deref()) {
-            let now = Instant::now();
+            let now = StickyInstant::now();
             let mut table = lock_unpoisoned(table);
             if let StickyLookup::Pinned(node) = table.lookup(key, now) {
                 if self.is_pickable(group, node) {
@@ -2823,7 +2838,7 @@ impl OutboundSelectionOverlay {
             RoutingBalancerStrategy::LeastLoad(settings) => self.select_least_load(group, settings),
         };
         if let (Some(node), Some(table), Some(key)) = (selected, sticky, sticky_key.as_deref()) {
-            let evicted = lock_unpoisoned(table).pin(key, node, Instant::now());
+            let evicted = lock_unpoisoned(table).pin(key, node, StickyInstant::now());
             if evicted > 0 {
                 self.log_debug(|| {
                     format!(
@@ -2871,8 +2886,8 @@ impl OutboundSelectionOverlay {
             .filter(|(_, node)| !is_retry_excluded(*node))
             .filter_map(|(index, node)| {
                 let health = self.health_state(node)?;
-                let unhealthy = OutboundHealthState::from_u8(health.state.load(Ordering::Acquire))
-                    == OutboundHealthState::Unhealthy;
+                let unhealthy =
+                    self.selectable_state(node, health) == OutboundHealthState::Unhealthy;
                 let last_failure_ms = if health.consecutive_failures.load(Ordering::Acquire) > 0 {
                     health.last_try_unix_ms.load(Ordering::Acquire)
                 } else {
@@ -2893,21 +2908,69 @@ impl OutboundSelectionOverlay {
             return false;
         }
         match group.strategy() {
-            RoutingBalancerStrategy::LeastPing | RoutingBalancerStrategy::LeastLoad(_) => {
-                self.health_state_of(node) == OutboundHealthState::Healthy
-            }
+            RoutingBalancerStrategy::LeastPing => self.health_state(node).is_some_and(|health| {
+                self.selectable_state(node, health) == OutboundHealthState::Healthy
+            }),
+            // Nowa6: the hard filters of `leastLoad` too (`maxRTT`, no
+            // sample, `tolerance`), as `select_least_load` applies them.
+            RoutingBalancerStrategy::LeastLoad(settings) => self
+                .least_load_metrics_if_eligible(node, settings)
+                .is_some(),
             RoutingBalancerStrategy::Random | RoutingBalancerStrategy::RoundRobin => {
                 self.is_candidate(group, node)
             }
         }
     }
 
+    /// Nowa6: the health a balancer judges `node` by. Under `probeScope:
+    /// "active"` (see [`Self::distrust_failed_idle`]) a subject that is
+    /// healthy by its window but idle, with its latest probe failed, counts
+    /// as unhealthy.
+    fn selectable_state(
+        &self,
+        node: OutboundNodeId,
+        health: &OutboundHealthAtomicState,
+    ) -> OutboundHealthState {
+        let state = OutboundHealthState::from_u8(health.state.load(Ordering::Acquire));
+        if state != OutboundHealthState::Healthy {
+            return state;
+        }
+        let window_ms = self.distrust_idle_failures_ms.load(Ordering::Relaxed);
+        if window_ms == 0 || health.consecutive_failures.load(Ordering::Acquire) == 0 {
+            return state;
+        }
+        if self.selected_within(node, Duration::from_millis(window_ms)) {
+            state
+        } else {
+            OutboundHealthState::Unhealthy
+        }
+    }
+
+    /// Nowa6: set by a burst observatory with `probeScope: "active"`;
+    /// `window` is its sampling period. See [`Self::selectable_state`].
+    pub(crate) fn distrust_failed_idle(&self, window: Duration) {
+        let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.distrust_idle_failures_ms
+            .store(window_ms, Ordering::Relaxed);
+    }
+
+    /// Nowa6: the subjects picked after being idle, see `mark_selected`.
+    pub(crate) fn activations(&self) -> &crate::health::FailureReports {
+        &self.activations
+    }
+
     fn mark_selected(&self, node: OutboundNodeId) {
         if let Some(health) = self.health_state(node) {
-            health.last_selected_ms.store(
-                crate::runtime_log::monotonic_millis().saturating_add(1),
-                Ordering::Relaxed,
-            );
+            let now = crate::runtime_log::monotonic_millis().saturating_add(1);
+            let previous = health.last_selected_ms.swap(now, Ordering::Relaxed);
+            // Nowa6: a subject that was idle is probed at once, so that its
+            // first flows do not ride on samples a full probe took long ago.
+            let window_ms = self.distrust_idle_failures_ms.load(Ordering::Relaxed);
+            if window_ms > 0 && (previous == 0 || now.saturating_sub(previous) > window_ms) {
+                if let Some(index) = self.leaf_index(node) {
+                    self.activations.report(index);
+                }
+            }
         }
     }
 
@@ -2957,6 +3020,14 @@ impl OutboundSelectionOverlay {
             let Some(table) = table else {
                 continue;
             };
+            // Nowa6: a balancer without `node` among its members has no pin
+            // to it; its table is not locked or scanned.
+            if !self.graph.selector_groups()[index]
+                .members()
+                .contains(&node)
+            {
+                continue;
+            }
             let dropped = lock_unpoisoned(table).unpin_node(node);
             if dropped == 0 {
                 continue;
@@ -2976,6 +3047,29 @@ impl OutboundSelectionOverlay {
                 });
             }
         }
+    }
+
+    /// Nowa6: drops every pin of every sticky balancer, when the device
+    /// changed network; returns how many.
+    pub(crate) fn clear_sticky_pins(&self) -> usize {
+        let mut dropped = 0;
+        for (index, table) in self.sticky.iter().enumerate() {
+            let Some(table) = table else {
+                continue;
+            };
+            let cleared = lock_unpoisoned(table).clear();
+            if cleared > 0 {
+                dropped += cleared;
+                let group = &self.graph.selector_groups()[index];
+                self.log_debug(|| {
+                    format!(
+                        "Debug stickyPin reset balancer={} keys={cleared} reason=networkChanged",
+                        group.tag()
+                    )
+                });
+            }
+        }
+        dropped
     }
 
     /// Nowa fork: the pins of `group_tag`, for tests.
@@ -3048,8 +3142,7 @@ impl OutboundSelectionOverlay {
 
     fn is_eligible(&self, node: OutboundNodeId) -> bool {
         self.health_state(node).is_some_and(|health| {
-            OutboundHealthState::from_u8(health.state.load(Ordering::Acquire))
-                != OutboundHealthState::Unhealthy
+            self.selectable_state(node, health) != OutboundHealthState::Unhealthy
         })
     }
 
@@ -3113,12 +3206,46 @@ impl OutboundSelectionOverlay {
             .filter(|node| !is_retry_excluded(*node))
             .filter_map(|node| {
                 let health = self.health_state(node)?;
-                (OutboundHealthState::from_u8(health.state.load(Ordering::Acquire))
-                    == OutboundHealthState::Healthy)
+                (self.selectable_state(node, health) == OutboundHealthState::Healthy)
                     .then(|| (health.delay_ms.load(Ordering::Acquire), node))
             })
             .min_by_key(|(delay_ms, _)| *delay_ms)
             .map(|(_, node)| node)
+    }
+
+    /// The `leastLoad` window of `node` when the strategy may pick it:
+    /// healthy, under `maxRTT`, with a sample, within `tolerance`.
+    fn least_load_metrics_if_eligible(
+        &self,
+        node: OutboundNodeId,
+        settings: &RoutingLeastLoadSettings,
+    ) -> Option<OutboundHealthWindowMetrics> {
+        if is_retry_excluded(node) {
+            return None;
+        }
+        let health = self.health_state(node)?;
+        if self.selectable_state(node, health) != OutboundHealthState::Healthy {
+            return None;
+        }
+        let delay_ms = health.delay_ms.load(Ordering::Acquire);
+        let max_rtt_ms = settings
+            .max_rtt
+            .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
+        if max_rtt_ms.is_some_and(|maximum| delay_ms >= maximum) {
+            return None;
+        }
+        let metrics =
+            OutboundHealthWindowMetrics::decode(health.least_load_metrics.load(Ordering::Acquire));
+        if metrics.sample_count == 0 {
+            return None;
+        }
+        if settings.tolerance_millionths > 0
+            && u128::from(metrics.failure_count) * 1_000_000
+                > u128::from(metrics.sample_count) * u128::from(settings.tolerance_millionths)
+        {
+            return None;
+        }
+        Some(metrics)
     }
 
     fn select_least_load(
@@ -3126,9 +3253,6 @@ impl OutboundSelectionOverlay {
         group: &OutboundSelectorGroup,
         settings: &RoutingLeastLoadSettings,
     ) -> Option<OutboundNodeId> {
-        let max_rtt_ms = settings
-            .max_rtt
-            .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
         let mut candidates = group
             .members()
             .iter()
@@ -3136,29 +3260,7 @@ impl OutboundSelectionOverlay {
             .enumerate()
             .filter(|(_, node)| !is_retry_excluded(*node))
             .filter_map(|(member_index, node)| {
-                let health = self.health_state(node)?;
-                if OutboundHealthState::from_u8(health.state.load(Ordering::Acquire))
-                    != OutboundHealthState::Healthy
-                {
-                    return None;
-                }
-                let delay_ms = health.delay_ms.load(Ordering::Acquire);
-                if max_rtt_ms.is_some_and(|maximum| delay_ms >= maximum) {
-                    return None;
-                }
-                let metrics = OutboundHealthWindowMetrics::decode(
-                    health.least_load_metrics.load(Ordering::Acquire),
-                );
-                if metrics.sample_count == 0 {
-                    return None;
-                }
-                if settings.tolerance_millionths > 0
-                    && u128::from(metrics.failure_count) * 1_000_000
-                        > u128::from(metrics.sample_count)
-                            * u128::from(settings.tolerance_millionths)
-                {
-                    return None;
-                }
+                let metrics = self.least_load_metrics_if_eligible(node, settings)?;
                 let tag = self.graph.node(node)?.tag()?;
                 let cost = group
                     .least_load_costs

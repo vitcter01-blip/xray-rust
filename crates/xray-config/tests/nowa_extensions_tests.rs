@@ -184,3 +184,96 @@ fn probe_scope_rejects_what_it_cannot_read() {
         assert!(parse_xray_json(&with_burst(extra)).is_err(), "{extra}");
     }
 }
+
+/// Nowa6: a sampling period shorter than a minute bounds the full probe
+/// interval too, so that idle subjects keep two valid samples.
+#[test]
+fn full_probe_interval_never_exceeds_a_short_sampling_period() {
+    let short = |extra: &str| {
+        let raw = format!(
+            r#"{{
+              "burstObservatory": {{"subjectSelector": ["proxy-"],
+                "pingConfig": {{"interval": "10s", "sampling": 2}},
+                "probeScope": "active"{extra}}},
+              "outbounds": [{{"tag": "direct", "protocol": "freedom"}}]
+            }}"#
+        );
+        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{extra}: {error:?}"));
+        let warned = warnings(&parsed);
+        (
+            parsed
+                .config
+                .burst_observatory
+                .unwrap()
+                .scope
+                .full_probe_interval,
+            warned,
+        )
+    };
+    // The period is 20 s.
+    assert_eq!(short(""), (Duration::from_secs(20), Vec::new()));
+    for interval in ["30s", "5m", "15s"] {
+        assert_eq!(
+            short(&format!(r#", "fullProbeInterval": "{interval}""#)),
+            (
+                Duration::from_secs(20),
+                vec!["$.burstObservatory.fullProbeInterval".to_owned()]
+            ),
+            "{interval}"
+        );
+    }
+    // Below a minute is raised to a minute, but never past the period.
+    assert_eq!(
+        short(r#", "fullProbeInterval": "5s""#),
+        (
+            Duration::from_secs(20),
+            vec!["$.burstObservatory.fullProbeInterval".to_owned()]
+        )
+    );
+    assert_eq!(
+        short(r#", "fullProbeInterval": "20s""#),
+        (Duration::from_secs(20), Vec::new())
+    );
+}
+
+/// Nowa6: `idleTimeout` is at least a second and at most seven days,
+/// written as a number or as a string.
+#[test]
+fn sticky_idle_timeout_is_bounded() {
+    let week = Duration::from_secs(7 * 24 * 3600);
+    for (raw, expected, warns) in [
+        (r#"{"idleTimeout": "500ms"}"#, Duration::from_secs(1), true),
+        (r#"{"idleTimeout": 0.2}"#, Duration::from_secs(1), true),
+        (r#"{"idleTimeout": "1s"}"#, Duration::from_secs(1), false),
+        (r#"{"idleTimeout": "720h"}"#, week, false),
+        (r#"{"idleTimeout": 1000000000}"#, week, false),
+    ] {
+        let (parsed, warned) = sticky(&format!(r#", "sticky": {raw}"#));
+        assert_eq!(parsed.unwrap().idle_timeout, expected, "{raw}");
+        assert_eq!(
+            warned == ["$.routing.balancers[0].sticky.idleTimeout"],
+            warns,
+            "{raw}: {warned:?}"
+        );
+    }
+}
+
+/// Nowa6: a whole number written as a float is a count; a fraction is not.
+#[test]
+fn sticky_max_keys_takes_whole_floats() {
+    let (parsed, warned) = sticky(r#", "sticky": {"maxKeys": 4096.0}"#);
+    assert_eq!(parsed.unwrap().max_keys, 4_096);
+    assert!(warned.is_empty());
+    for raw in [
+        r#"{"maxKeys": 1.5}"#,
+        r#"{"maxKeys": -16.0}"#,
+        r#"{"maxKeys": "4096"}"#,
+    ] {
+        let error =
+            parse_xray_json(&with_balancer(&format!(r#", "sticky": {raw}"#))).expect_err(raw);
+        assert!(
+            format!("{error:?}").contains("non-negative whole number"),
+            "{raw}: {error:?}"
+        );
+    }
+}

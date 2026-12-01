@@ -103,8 +103,7 @@ impl Parser<'_> {
         observatory: &Value,
         ping: &BurstPingConfig,
     ) -> Option<BurstProbeScope> {
-        let mut scope = BurstProbeScope::default();
-        scope.active_only = match observatory.get("probeScope") {
+        let active_only = match observatory.get("probeScope") {
             None | Some(Value::Null) => false,
             Some(Value::String(raw)) if raw.is_empty() || raw.eq_ignore_ascii_case("all") => false,
             Some(Value::String(raw)) if raw.eq_ignore_ascii_case("active") => true,
@@ -124,9 +123,12 @@ impl Parser<'_> {
             }
         };
         // Subjects not in use must keep two valid samples: at least one
-        // full probe per sampling period, half the life of a sample.
-        let longest = ping.sampling_period().max(MIN_BURST_FULL_PROBE_INTERVAL);
-        scope.full_probe_interval = match self.burst_ping_duration(
+        // full probe per sampling period, half the life of a sample. Nowa6:
+        // that bound holds even below the usual minimum of a minute, when
+        // the sampling period is shorter.
+        let longest = ping.sampling_period();
+        let shortest = MIN_BURST_FULL_PROBE_INTERVAL.min(longest);
+        let full_probe_interval = match self.burst_ping_duration(
             observatory,
             PATH,
             "fullProbeInterval",
@@ -142,14 +144,12 @@ impl Parser<'_> {
             Some(SignedDuration::NonNegative(interval)) if interval.is_zero() => {
                 DEFAULT_BURST_FULL_PROBE_INTERVAL.min(longest)
             }
-            Some(SignedDuration::NonNegative(interval))
-                if interval < MIN_BURST_FULL_PROBE_INTERVAL =>
-            {
+            Some(SignedDuration::NonNegative(interval)) if interval < shortest => {
                 self.warning(
                     format!("{PATH}.fullProbeInterval"),
-                    format!("fullProbeInterval {interval:?} is too short, using 1m"),
+                    format!("fullProbeInterval {interval:?} is too short, using {shortest:?}"),
                 );
-                MIN_BURST_FULL_PROBE_INTERVAL
+                shortest
             }
             Some(SignedDuration::NonNegative(interval)) if interval > longest => {
                 self.warning(
@@ -162,7 +162,7 @@ impl Parser<'_> {
             }
             Some(SignedDuration::NonNegative(interval)) => interval,
         };
-        scope.full_probe_on_dial_error = match observatory.get("fullProbeOnDialError") {
+        let full_probe_on_dial_error = match observatory.get("fullProbeOnDialError") {
             None | Some(Value::Null) => true,
             Some(Value::Bool(enabled)) => *enabled,
             Some(_) => {
@@ -173,7 +173,7 @@ impl Parser<'_> {
                 return None;
             }
         };
-        if !scope.active_only
+        if !active_only
             && (observatory
                 .get("fullProbeInterval")
                 .is_some_and(|value| !value.is_null())
@@ -186,7 +186,11 @@ impl Parser<'_> {
                 "fullProbeInterval and fullProbeOnDialError are ignored without probeScope \"active\"",
             );
         }
-        Some(scope)
+        Some(BurstProbeScope {
+            active_only,
+            full_probe_interval,
+            full_probe_on_dial_error,
+        })
     }
 
     /// `subjectSelector` of either observatory: outbound tag prefixes.

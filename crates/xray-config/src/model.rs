@@ -123,7 +123,8 @@ pub struct BurstProbeScope {
 /// period shorter than this lowers it, so that subjects not in use keep two
 /// valid samples.
 pub const DEFAULT_BURST_FULL_PROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// A shorter `fullProbeInterval` is raised to this.
+/// A shorter `fullProbeInterval` is raised to this, or to the sampling
+/// period when that is shorter still.
 pub const MIN_BURST_FULL_PROBE_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Default for BurstProbeScope {
@@ -238,9 +239,14 @@ pub enum StickyKeyPart {
 }
 
 pub const DEFAULT_STICKY_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Nowa6: a shorter `idleTimeout` is raised to this, with a warning.
+pub const MIN_STICKY_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+/// A longer `idleTimeout`, number or string, is lowered to this.
+pub const MAX_STICKY_IDLE_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const DEFAULT_STICKY_MAX_KEYS: u32 = 4_096;
 pub const MIN_STICKY_MAX_KEYS: u32 = 16;
-/// About 1.5 MB of pins at most, for a phone's network extension.
+/// About 2.7 MB of pins per balancer at most (110 to 200 bytes a pin, see
+/// the core's `outbound/sticky.rs`), for a phone's network extension.
 pub const MAX_STICKY_MAX_KEYS: u32 = 16_384;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
