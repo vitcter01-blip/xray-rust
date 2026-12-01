@@ -329,13 +329,11 @@ impl TunRuntimeOptions {
                 inbound_queue_depth: MOBILE_TUN_INBOUND_QUEUE_DEPTH,
                 outbound_queue_depth: TUN_OUTBOUND_QUEUE_DEPTH,
             },
-            TunRuntimeProfile::Default | TunRuntimeProfile::Desktop => {
-                TunQueueOptions {
-                    mtu: self.mtu.get(),
-                    inbound_queue_depth: TUN_INBOUND_QUEUE_DEPTH,
-                    outbound_queue_depth: TUN_OUTBOUND_QUEUE_DEPTH,
-                }
-            }
+            TunRuntimeProfile::Default | TunRuntimeProfile::Desktop => TunQueueOptions {
+                mtu: self.mtu.get(),
+                inbound_queue_depth: TUN_INBOUND_QUEUE_DEPTH,
+                outbound_queue_depth: TUN_OUTBOUND_QUEUE_DEPTH,
+            },
         }
     }
 }
@@ -1480,6 +1478,11 @@ impl Core {
         let config = Arc::clone(&self.config);
         let outbound_router = Arc::clone(&self.outbound_router);
         let has_tun_inbound = !tun_inbounds.is_empty();
+        // Nowa fork: sticky balancers log the pins that move.
+        outbound_router
+            .selection()
+            .set_logger(self.runtime_logger.clone());
+        log_sticky_balancers(&self.runtime_logger, &config);
         let runtime_dns_resolvers =
             self.runtime_dns_resolvers(&config, &outbound_router, has_tun_inbound);
         // The fresh fake-IP mapper takes over the mappings the core stopped
@@ -1702,7 +1705,8 @@ impl Core {
                     Arc::clone(&runtime_dns_resolvers.destination),
                     Arc::clone(&runtime_dns_resolvers.bootstrap),
                     Arc::clone(&self.transport_dialer),
-                );
+                )
+                .with_scope(observatory.scope);
                 let task = tokio::spawn(health::run_burst_observatory(
                     runtime,
                     self.shutdown.subscribe(),
@@ -1753,6 +1757,39 @@ impl Core {
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Nowa fork: one line per sticky balancer when the core starts.
+fn log_sticky_balancers(logger: &RuntimeLogger, config: &CoreConfig) {
+    if !logger.is_enabled() {
+        return;
+    }
+    let observed = config.observatory.is_some() || config.burst_observatory.is_some();
+    for balancer in &config.routing.balancers {
+        let Some(sticky) = &balancer.sticky else {
+            continue;
+        };
+        let key = sticky
+            .key
+            .iter()
+            .map(|part| match part {
+                xray_config::StickyKeyPart::User => "user",
+                xray_config::StickyKeyPart::SourceIp => "sourceIP",
+                xray_config::StickyKeyPart::Destination => "destination",
+                xray_config::StickyKeyPart::InboundTag => "inboundTag",
+                xray_config::StickyKeyPart::Process => "process",
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        logger.debug(|| {
+            format!(
+                "Debug stickyPin balancer={} key={key} idleTimeout={}s maxKeys={} observed={observed}",
+                balancer.tag,
+                sticky.idle_timeout.as_secs(),
+                sticky.max_keys,
+            )
+        });
+    }
 }
 
 fn system_dns_resolver() -> Arc<dyn DnsResolver> {

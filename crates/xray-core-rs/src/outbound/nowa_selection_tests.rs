@@ -148,8 +148,7 @@ async fn a_retry_passes_over_the_members_its_flow_failed_through() {
     let retried = with_retry_excluded(vec![proxy_a], async { selected(&router) }).await;
     assert_eq!(retried.as_deref(), Some("proxy-b"));
     // Every member tried: the last resort passes over them too.
-    let exhausted =
-        with_retry_excluded(vec![proxy_a, proxy_b], async { selected(&router) }).await;
+    let exhausted = with_retry_excluded(vec![proxy_a, proxy_b], async { selected(&router) }).await;
     assert_eq!(exhausted.as_deref(), Some("block"));
     // The exclusion holds only inside its scope.
     assert_eq!(selected(&router).as_deref(), Some("proxy-a"));

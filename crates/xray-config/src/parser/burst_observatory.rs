@@ -7,10 +7,11 @@ use serde_json::Value;
 
 use super::{parse_xray_duration, Parser, MAX_OBSERVATORY_SUBJECT_SELECTORS};
 use crate::model::{
-    BurstObservatoryConfig, BurstPingConfig, DEFAULT_BURST_OBSERVATORY_DESTINATION,
-    DEFAULT_BURST_OBSERVATORY_HTTP_METHOD, DEFAULT_BURST_OBSERVATORY_INTERVAL,
-    DEFAULT_BURST_OBSERVATORY_SAMPLING, DEFAULT_BURST_OBSERVATORY_TIMEOUT,
-    MAX_BURST_OBSERVATORY_INTERVAL, MAX_BURST_OBSERVATORY_SAMPLING, MAX_BURST_OBSERVATORY_TIMEOUT,
+    BurstObservatoryConfig, BurstPingConfig, BurstProbeScope, DEFAULT_BURST_FULL_PROBE_INTERVAL,
+    DEFAULT_BURST_OBSERVATORY_DESTINATION, DEFAULT_BURST_OBSERVATORY_HTTP_METHOD,
+    DEFAULT_BURST_OBSERVATORY_INTERVAL, DEFAULT_BURST_OBSERVATORY_SAMPLING,
+    DEFAULT_BURST_OBSERVATORY_TIMEOUT, MAX_BURST_OBSERVATORY_INTERVAL,
+    MAX_BURST_OBSERVATORY_SAMPLING, MAX_BURST_OBSERVATORY_TIMEOUT, MIN_BURST_FULL_PROBE_INTERVAL,
     MIN_BURST_OBSERVATORY_INTERVAL,
 };
 use crate::surface;
@@ -86,10 +87,106 @@ impl Parser<'_> {
             );
         }
 
+        let scope = self.parse_burst_probe_scope(observatory, &ping)?;
+
         Some(BurstObservatoryConfig {
             subject_selectors,
             ping,
+            scope,
         })
+    }
+
+    /// Nowa fork: `probeScope`, `fullProbeInterval` and
+    /// `fullProbeOnDialError`, as Ferrum reads them.
+    fn parse_burst_probe_scope(
+        &mut self,
+        observatory: &Value,
+        ping: &BurstPingConfig,
+    ) -> Option<BurstProbeScope> {
+        let mut scope = BurstProbeScope::default();
+        scope.active_only = match observatory.get("probeScope") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(raw)) if raw.is_empty() || raw.eq_ignore_ascii_case("all") => false,
+            Some(Value::String(raw)) if raw.eq_ignore_ascii_case("active") => true,
+            Some(Value::String(raw)) => {
+                self.error(
+                    format!("{PATH}.probeScope"),
+                    format!("unknown probeScope: {raw} (expected all or active)"),
+                );
+                return None;
+            }
+            Some(_) => {
+                self.error(
+                    format!("{PATH}.probeScope"),
+                    "burstObservatory probeScope must be a string or null",
+                );
+                return None;
+            }
+        };
+        // Subjects not in use must keep two valid samples: at least one
+        // full probe per sampling period, half the life of a sample.
+        let longest = ping.sampling_period().max(MIN_BURST_FULL_PROBE_INTERVAL);
+        scope.full_probe_interval = match self.burst_ping_duration(
+            observatory,
+            PATH,
+            "fullProbeInterval",
+        )? {
+            None => DEFAULT_BURST_FULL_PROBE_INTERVAL.min(longest),
+            Some(SignedDuration::Negative) => {
+                self.error(
+                    format!("{PATH}.fullProbeInterval"),
+                    "fullProbeInterval must not be negative",
+                );
+                return None;
+            }
+            Some(SignedDuration::NonNegative(interval)) if interval.is_zero() => {
+                DEFAULT_BURST_FULL_PROBE_INTERVAL.min(longest)
+            }
+            Some(SignedDuration::NonNegative(interval))
+                if interval < MIN_BURST_FULL_PROBE_INTERVAL =>
+            {
+                self.warning(
+                    format!("{PATH}.fullProbeInterval"),
+                    format!("fullProbeInterval {interval:?} is too short, using 1m"),
+                );
+                MIN_BURST_FULL_PROBE_INTERVAL
+            }
+            Some(SignedDuration::NonNegative(interval)) if interval > longest => {
+                self.warning(
+                    format!("{PATH}.fullProbeInterval"),
+                    format!(
+                        "fullProbeInterval {interval:?} would let samples of idle outbounds expire, using the sampling period {longest:?}"
+                    ),
+                );
+                longest
+            }
+            Some(SignedDuration::NonNegative(interval)) => interval,
+        };
+        scope.full_probe_on_dial_error = match observatory.get("fullProbeOnDialError") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(_) => {
+                self.error(
+                    format!("{PATH}.fullProbeOnDialError"),
+                    "burstObservatory fullProbeOnDialError must be a boolean or null",
+                );
+                return None;
+            }
+        };
+        if !scope.active_only
+            && (observatory
+                .get("fullProbeInterval")
+                .is_some_and(|value| !value.is_null())
+                || observatory
+                    .get("fullProbeOnDialError")
+                    .is_some_and(|value| !value.is_null()))
+        {
+            self.warning(
+                PATH,
+                "fullProbeInterval and fullProbeOnDialError are ignored without probeScope \"active\"",
+            );
+        }
+        Some(scope)
     }
 
     /// `subjectSelector` of either observatory: outbound tag prefixes.

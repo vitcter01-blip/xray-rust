@@ -6,7 +6,8 @@ use crate::surface;
 use crate::{
     DomainNameMode, RoutingAttributes, RoutingBalancer, RoutingBalancerStrategy, RoutingConfig,
     RoutingDomainStrategy, RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin,
-    RoutingRule, RoutingRuleTarget, RoutingUsers,
+    RoutingRule, RoutingRuleTarget, RoutingStickyConfig, RoutingUsers, StickyKeyPart,
+    DEFAULT_STICKY_IDLE_TIMEOUT, DEFAULT_STICKY_MAX_KEYS, MAX_STICKY_MAX_KEYS, MIN_STICKY_MAX_KEYS,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -174,11 +175,145 @@ impl Parser<'_> {
             }
         };
 
+        let sticky = match balancer.get("sticky") {
+            None | Some(Value::Null) => None,
+            Some(sticky) => Some(self.parse_balancer_sticky(sticky, &format!("{path}.sticky"))?),
+        };
+
         Some(RoutingBalancer {
             tag: tag.to_owned(),
             selectors,
             strategy,
             fallback_tag,
+            sticky,
+        })
+    }
+
+    /// Nowa fork: `sticky`, with Ferrum's keys. `key` is one part or a list
+    /// of them; `idleTimeout` a duration string or a number of seconds.
+    fn parse_balancer_sticky(&mut self, sticky: &Value, path: &str) -> Option<RoutingStickyConfig> {
+        if !sticky.is_object() {
+            self.error(path, "routing balancer sticky must be an object or null");
+            return None;
+        }
+        self.reject_unknown_fields(sticky, path, &surface::BALANCER_STICKY);
+        let raw_parts = match sticky.get("key") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(part)) => vec![part.as_str()],
+            Some(Value::Array(parts)) => {
+                let mut names = Vec::with_capacity(parts.len());
+                for (index, part) in parts.iter().enumerate() {
+                    let Some(part) = part.as_str() else {
+                        self.error(
+                            format!("{path}.key[{index}]"),
+                            "sticky key part must be a string",
+                        );
+                        return None;
+                    };
+                    names.push(part);
+                }
+                names
+            }
+            Some(_) => {
+                self.error(
+                    format!("{path}.key"),
+                    "sticky key must be a string or an array",
+                );
+                return None;
+            }
+        };
+        let mut key = Vec::with_capacity(raw_parts.len().max(1));
+        for name in raw_parts {
+            let part = match name.to_ascii_lowercase().as_str() {
+                "user" => StickyKeyPart::User,
+                "sourceip" | "source" => StickyKeyPart::SourceIp,
+                "destination" | "target" => StickyKeyPart::Destination,
+                "inboundtag" | "inbound" => StickyKeyPart::InboundTag,
+                "process" => StickyKeyPart::Process,
+                _ => {
+                    self.error(
+                        format!("{path}.key"),
+                        format!(
+                            "unknown sticky key part: {name} (user, sourceIP, destination, inboundTag or process)"
+                        ),
+                    );
+                    return None;
+                }
+            };
+            if !key.contains(&part) {
+                key.push(part);
+            }
+        }
+        if key.is_empty() {
+            key.push(StickyKeyPart::Destination);
+        }
+        let idle_timeout = match sticky.get("idleTimeout") {
+            None | Some(Value::Null) => DEFAULT_STICKY_IDLE_TIMEOUT,
+            Some(Value::Number(seconds)) => match seconds.as_f64() {
+                Some(seconds) if seconds.is_finite() && seconds >= 0.0 => {
+                    if seconds == 0.0 {
+                        DEFAULT_STICKY_IDLE_TIMEOUT
+                    } else {
+                        std::time::Duration::from_secs_f64(seconds.min(7.0 * 24.0 * 3600.0))
+                    }
+                }
+                _ => {
+                    self.error(
+                        format!("{path}.idleTimeout"),
+                        "sticky idleTimeout must not be negative",
+                    );
+                    return None;
+                }
+            },
+            Some(Value::String(raw)) if raw.is_empty() || raw == "0" => DEFAULT_STICKY_IDLE_TIMEOUT,
+            Some(Value::String(raw)) => match parse_xray_duration(raw) {
+                Some(duration) if duration.is_zero() => DEFAULT_STICKY_IDLE_TIMEOUT,
+                Some(duration) => duration,
+                None => {
+                    self.error(
+                        format!("{path}.idleTimeout"),
+                        "sticky idleTimeout must be a duration string or a number of seconds",
+                    );
+                    return None;
+                }
+            },
+            Some(_) => {
+                self.error(
+                    format!("{path}.idleTimeout"),
+                    "sticky idleTimeout must be a duration string or a number of seconds",
+                );
+                return None;
+            }
+        };
+        let max_keys = match sticky.get("maxKeys") {
+            None | Some(Value::Null) => DEFAULT_STICKY_MAX_KEYS,
+            Some(value) => match value.as_u64() {
+                Some(0) => DEFAULT_STICKY_MAX_KEYS,
+                Some(count) if count < u64::from(MIN_STICKY_MAX_KEYS) => {
+                    self.warning(
+                        format!("{path}.maxKeys"),
+                        format!("sticky maxKeys {count} is too small, using {MIN_STICKY_MAX_KEYS}"),
+                    );
+                    MIN_STICKY_MAX_KEYS
+                }
+                Some(count) if count > u64::from(MAX_STICKY_MAX_KEYS) => {
+                    self.warning(
+                        format!("{path}.maxKeys"),
+                        format!("sticky maxKeys {count} is too large, using {MAX_STICKY_MAX_KEYS}"),
+                    );
+                    MAX_STICKY_MAX_KEYS
+                }
+                Some(count) => count as u32,
+                None => {
+                    self.error(format!("{path}.maxKeys"), "sticky maxKeys must be positive");
+                    return None;
+                }
+            },
+        };
+        Some(RoutingStickyConfig {
+            key,
+            idle_timeout,
+            max_keys,
         })
     }
 

@@ -210,6 +210,7 @@ fn burst_observatory_config(ping: BurstPingConfig) -> CoreConfig {
         burst_observatory: Some(BurstObservatoryConfig {
             subject_selectors: vec!["proxy-".to_owned()],
             ping,
+            scope: Default::default(),
         }),
         ..observatory_config(String::new())
     }
@@ -340,6 +341,7 @@ async fn the_classic_observatory_governs_when_both_are_configured() {
                 destination: format!("http://127.0.0.1:{}/generate_204", burst.port()),
                 ..BurstPingConfig::default()
             },
+            scope: Default::default(),
         }),
         ..observatory_config(format!("http://127.0.0.1:{}/generate_204", classic.port()))
     };

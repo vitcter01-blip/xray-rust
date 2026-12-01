@@ -3741,8 +3741,7 @@ async fn bridge_tcp_flow_inner(
             Ok((_, _, node))
                 if !retry_excluded.is_empty()
                     && !node.is_some_and(|node| {
-                        !retry_excluded.contains(&node)
-                            && is_tcp_retry_member(&context, node)
+                        !retry_excluded.contains(&node) && is_tcp_retry_member(&context, node)
                     }) =>
             {
                 break;

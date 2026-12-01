@@ -99,6 +99,41 @@ pub const DEFAULT_BURST_OBSERVATORY_HTTP_METHOD: &str = "HEAD";
 pub struct BurstObservatoryConfig {
     pub subject_selectors: Vec<String>,
     pub ping: BurstPingConfig,
+    /// Nowa fork: which subjects the scheduled pings cover.
+    pub scope: BurstProbeScope,
+}
+
+/// Nowa fork, under the names Ferrum gives them: `burstObservatory`
+/// `probeScope`, `fullProbeInterval` and `fullProbeOnDialError`. Xray-core
+/// ignores the three keys.
+///
+/// With `probeScope: "active"` the scheduled pings go only to the subjects a
+/// balancer picked within the last sampling period; every subject is pinged
+/// once every `full_probe_interval`, and, with `full_probe_on_dial_error`,
+/// once more when a flow fails to open through one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BurstProbeScope {
+    /// `probeScope: "active"`; `false` is `"all"`, Xray-core's behavior.
+    pub active_only: bool,
+    pub full_probe_interval: Duration,
+    pub full_probe_on_dial_error: bool,
+}
+
+/// `fullProbeInterval` of a burst observatory that names none. A sampling
+/// period shorter than this lowers it, so that subjects not in use keep two
+/// valid samples.
+pub const DEFAULT_BURST_FULL_PROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// A shorter `fullProbeInterval` is raised to this.
+pub const MIN_BURST_FULL_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+
+impl Default for BurstProbeScope {
+    fn default() -> Self {
+        Self {
+            active_only: false,
+            full_probe_interval: DEFAULT_BURST_FULL_PROBE_INTERVAL,
+            full_probe_on_dial_error: true,
+        }
+    }
 }
 
 /// `burstObservatory.pingConfig` with Xray-core's defaults applied.
@@ -171,7 +206,42 @@ pub struct RoutingBalancer {
     pub selectors: Vec<String>,
     pub strategy: RoutingBalancerStrategy,
     pub fallback_tag: Option<String>,
+    /// Nowa fork: `sticky`, as Ferrum names it. Xray-core ignores the key.
+    pub sticky: Option<RoutingStickyConfig>,
 }
+
+/// Nowa fork: a balancer that keeps sending the flows of one key (by
+/// default their destination) through the member it picked for the first
+/// of them, while that member stays alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingStickyConfig {
+    /// What the flows of one pin share, in order; never empty.
+    pub key: Vec<StickyKeyPart>,
+    /// A pin unused for this long is dropped.
+    pub idle_timeout: Duration,
+    /// Pins kept per balancer; the least recently used go first.
+    pub max_keys: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickyKeyPart {
+    /// The authenticated user.
+    User,
+    /// The address the flow came from.
+    SourceIp,
+    /// The domain the flow goes to, sniffed or behind a fake IP, else its
+    /// address; the port is not part of it.
+    Destination,
+    InboundTag,
+    /// The local process; unknown here, so every flow shares one value.
+    Process,
+}
+
+pub const DEFAULT_STICKY_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const DEFAULT_STICKY_MAX_KEYS: u32 = 4_096;
+pub const MIN_STICKY_MAX_KEYS: u32 = 16;
+/// About 1.5 MB of pins at most, for a phone's network extension.
+pub const MAX_STICKY_MAX_KEYS: u32 = 16_384;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RoutingBalancerStrategy {

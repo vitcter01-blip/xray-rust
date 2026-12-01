@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use tokio::sync::futures::Notified;
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use xray_config::{BurstPingConfig, ObservatoryConfig, OBSERVATORY_PROBE_TIMEOUT};
+use xray_config::{BurstPingConfig, BurstProbeScope, ObservatoryConfig, OBSERVATORY_PROBE_TIMEOUT};
 use xray_transport::{DnsResolver, TransportDialer, TransportError};
 
 use crate::outbound::{
@@ -39,6 +39,9 @@ const BURST_CONNECTIVITY_BACKOFF_MIN: Duration = Duration::from_secs(5);
 /// site is down behind a working server, an outbound is probed at most this
 /// often for them.
 const FAILURE_REPROBE_COOLDOWN: Duration = Duration::from_secs(10);
+/// Nowa fork: the least time between two full probes that failures of real
+/// traffic bring under `probeScope: "active"`.
+const FULL_PROBE_DIAL_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// How long after its last pass finished a balancer with no healthy observed
 /// member may have all of them probed again for a failure. Doubled after each
@@ -288,6 +291,31 @@ pub(crate) struct BurstObservatoryRuntime {
     /// pings that failures of real traffic bring.
     last_ping: HashMap<OutboundNodeId, tokio::time::Instant>,
     reprobe_cooldown: Duration,
+    /// Nowa fork: `probeScope` and its full probes.
+    scope: BurstProbeScope,
+    full_probe: FullProbeState,
+}
+
+/// Nowa fork: the full probes of `probeScope: "active"`.
+#[derive(Debug, Default)]
+struct FullProbeState {
+    next: Option<tokio::time::Instant>,
+    last: Option<tokio::time::Instant>,
+    /// Subjects, by index, still to ping in the full probe under way.
+    queue: VecDeque<usize>,
+    dial_error_cooldown: Duration,
+    /// Scheduled pings of the round left out, subjects pinged as active.
+    skipped: u64,
+    active: HashSet<usize>,
+    /// Subjects whose kick ping, which every subject gets, is still due.
+    kick_pending: HashSet<usize>,
+}
+
+/// Why every subject is pinged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullProbeReason {
+    Interval,
+    DialError,
 }
 
 /// What one ping needs, shared by every ping task.
@@ -320,6 +348,11 @@ impl BurstObservatoryRuntime {
             ping: Arc::new(ping),
             last_ping: HashMap::new(),
             reprobe_cooldown: FAILURE_REPROBE_COOLDOWN,
+            scope: BurstProbeScope::default(),
+            full_probe: FullProbeState {
+                dial_error_cooldown: FULL_PROBE_DIAL_ERROR_COOLDOWN,
+                ..FullProbeState::default()
+            },
             nodes,
             selection,
             network_changes: transport_dialer.network_changes().observe(),
@@ -348,6 +381,145 @@ impl BurstObservatoryRuntime {
     fn with_reprobe_cooldown(mut self, cooldown: Duration) -> Self {
         self.reprobe_cooldown = cooldown;
         self
+    }
+
+    /// Nowa fork: `probeScope`, `fullProbeInterval` and
+    /// `fullProbeOnDialError`.
+    pub(crate) fn with_scope(mut self, scope: BurstProbeScope) -> Self {
+        self.scope = scope;
+        if scope.active_only {
+            self.selection.log_debug(|| {
+                format!(
+                    "Debug probeScope active subjects={} fullProbeInterval={}s fullProbeOnDialError={}",
+                    self.nodes.len(),
+                    scope.full_probe_interval.as_secs(),
+                    scope.full_probe_on_dial_error,
+                )
+            });
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn with_full_probe_dial_error_cooldown(mut self, cooldown: Duration) -> Self {
+        self.full_probe.dial_error_cooldown = cooldown;
+        self
+    }
+
+    /// Nowa fork. Under `probeScope: "active"` a scheduled ping goes only to
+    /// a subject some balancer picked within the last sampling period: the
+    /// outbounds in use are watched as closely as before, and the others are
+    /// pinged by the full probes alone. Without it every ping goes.
+    fn scheduled_ping_wanted(&mut self, subject: usize) -> bool {
+        if !self.scope.active_only || self.full_probe.kick_pending.remove(&subject) {
+            return true;
+        }
+        let active = self
+            .selection
+            .selected_within(self.nodes[subject], self.ping.sampling_period());
+        if active {
+            self.full_probe.active.insert(subject);
+        } else {
+            self.full_probe.skipped += 1;
+        }
+        active
+    }
+
+    /// Nowa fork: queues one ping of every subject but `except`, those
+    /// pinged within half an interval left out, and schedules the next full
+    /// probe a `fullProbeInterval` from `now`.
+    fn start_full_probe(
+        &mut self,
+        reason: FullProbeReason,
+        now: tokio::time::Instant,
+        except: &[OutboundNodeId],
+    ) {
+        self.full_probe.last = Some(now);
+        self.full_probe.next = Some(now + self.scope.full_probe_interval);
+        let fresh = self.ping.interval / 2;
+        let mut queued = 0usize;
+        for (subject, node) in self.nodes.iter().enumerate() {
+            if except.contains(node)
+                || self.full_probe.queue.contains(&subject)
+                || self
+                    .last_ping
+                    .get(node)
+                    .is_some_and(|last| now.saturating_duration_since(*last) < fresh)
+            {
+                continue;
+            }
+            self.full_probe.queue.push_back(subject);
+            queued += 1;
+        }
+        self.selection.log_debug(|| {
+            format!(
+                "Debug probeScope full reason={} subjects={queued}/{}",
+                match reason {
+                    FullProbeReason::Interval => "interval",
+                    FullProbeReason::DialError => "dialError",
+                },
+                self.nodes.len(),
+            )
+        });
+    }
+
+    /// Nowa fork: a flow failed to open through `reported`; under
+    /// `fullProbeOnDialError` the other subjects are pinged too, at most
+    /// once per cooldown, so that the balancer leaving a dead outbound finds
+    /// fresh samples of the ones it may take instead.
+    fn full_probe_after_dial_error(
+        &mut self,
+        now: tokio::time::Instant,
+        reported: &[OutboundNodeId],
+    ) {
+        if !self.scope.active_only || !self.scope.full_probe_on_dial_error || reported.is_empty() {
+            return;
+        }
+        if self.full_probe.last.is_some_and(|last| {
+            now.saturating_duration_since(last) < self.full_probe.dial_error_cooldown
+        }) {
+            return;
+        }
+        self.start_full_probe(FullProbeReason::DialError, now, reported);
+    }
+
+    /// The subjects real traffic failed through since they were last
+    /// pinged for it.
+    fn pending_reports(&self) -> Vec<OutboundNodeId> {
+        if !self.scope.active_only || !self.scope.full_probe_on_dial_error {
+            return Vec::new();
+        }
+        self.nodes
+            .iter()
+            .copied()
+            .filter(|node| {
+                self.selection
+                    .leaf_index(*node)
+                    .is_some_and(|slot| self.selection.failure_reports().is_pending(slot))
+            })
+            .collect()
+    }
+
+    fn full_probe_due(&self) -> Option<tokio::time::Instant> {
+        self.scope
+            .active_only
+            .then_some(self.full_probe.next)
+            .flatten()
+    }
+
+    /// Nowa fork: the round's summary line under `probeScope: "active"`.
+    fn log_round_scope(&mut self) {
+        if !self.scope.active_only {
+            return;
+        }
+        let skipped = std::mem::take(&mut self.full_probe.skipped);
+        let active = std::mem::take(&mut self.full_probe.active).len();
+        self.selection.log_debug(|| {
+            format!(
+                "Debug probeScope round active={active}/{} skipped={skipped}",
+                self.nodes.len()
+            )
+        });
     }
 
     /// Nowa fork. The subjects real traffic failed through that may be pinged
@@ -583,18 +755,39 @@ async fn run_burst_round(
     // Nowa fork: when a subject reported by real traffic, still cooling
     // down, may be pinged.
     let mut reported_due = Some(tokio::time::Instant::now());
+    // Nowa fork: the kick pings every subject, as a full probe does; the
+    // next full probe is a `fullProbeInterval` later.
+    if runtime.scope.active_only && (kick.is_some() || runtime.full_probe.next.is_none()) {
+        let now = tokio::time::Instant::now();
+        runtime.full_probe.last = Some(now);
+        runtime.full_probe.next = Some(now + runtime.scope.full_probe_interval);
+        runtime.full_probe.kick_pending = if kick.is_some() {
+            (0..runtime.nodes.len()).collect()
+        } else {
+            HashSet::new()
+        };
+    }
 
     loop {
         let due = schedule.get(next).map(|ping| started + ping.offset);
+        let full_due = runtime.full_probe_due();
+        let full_queued = !runtime.full_probe.queue.is_empty();
         tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown) => return BurstRoundEnd::Shutdown,
             () = network_changed(&mut runtime.network_changes) => {
                 return BurstRoundEnd::NetworkChanged;
             }
-            () = tokio::time::sleep_until(deadline) => return BurstRoundEnd::Elapsed,
+            () = tokio::time::sleep_until(deadline) => {
+                runtime.log_round_scope();
+                return BurstRoundEnd::Elapsed;
+            }
             () = reported_or_due(runtime.selection.failure_reports(), reported_due), if tasks.len() < MAX_CONCURRENT_HEALTH_PROBES => {
                 let now = tokio::time::Instant::now();
+                // Nowa fork: any report, a subject still cooling down's too,
+                // may bring a full probe.
+                let pending = runtime.pending_reports();
+                runtime.full_probe_after_dial_error(now, &pending);
                 let (reported, later) = runtime.take_reported(now);
                 reported_due = later;
                 for node in reported {
@@ -632,9 +825,29 @@ async fn run_burst_round(
                     .selection
                     .record_health_probe(node, outcome, unix_ms_now(), std::time::Instant::now());
             }
+            () = sleep_until_due(full_due), if full_due.is_some() => {
+                runtime.start_full_probe(FullProbeReason::Interval, tokio::time::Instant::now(), &[]);
+            }
+            () = std::future::ready(()), if full_queued && tasks.len() < MAX_CONCURRENT_HEALTH_PROBES => {
+                let Some(subject) = runtime.full_probe.queue.pop_front() else {
+                    continue;
+                };
+                let now = tokio::time::Instant::now();
+                let Some(role) = gate.admit(now) else {
+                    continue;
+                };
+                let node = runtime.nodes[subject];
+                runtime.last_ping.insert(node, now);
+                let probes = runtime.probes.clone();
+                let ping = Arc::clone(&runtime.ping);
+                tasks.spawn(async move { (node, role, burst_ping(&probes, &ping, node).await) });
+            }
             () = sleep_until_due(due), if due.is_some() && tasks.len() < MAX_CONCURRENT_HEALTH_PROBES => {
                 let subject = schedule[next].subject;
                 next += 1;
+                if !runtime.scheduled_ping_wanted(subject) {
+                    continue;
+                }
                 let Some(role) = gate.admit(tokio::time::Instant::now()) else {
                     continue;
                 };
@@ -720,7 +933,9 @@ fn witness_destination(destination: &str) -> Option<&'static str> {
     let lowered = destination.to_ascii_lowercase();
     let rest = lowered.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     let host = if host.starts_with('[') {
         return None;
     } else {
@@ -1332,6 +1547,8 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 
 #[cfg(test)]
 mod call_site_tests;
+#[cfg(test)]
+mod probe_scope_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2365,10 +2582,6 @@ mod tests {
         .unwrap_or_else(|_| panic!("outbound should become {state:?}"));
     }
 
-    /// End to end: a SOCKS flow routed by a `leastPing` balancer fails to
-    /// open through its dead server, the SOCKS inbound reports it, the
-    /// observatory confirms it with two probes and the next flow takes the
-    /// other server, all long before the ten-minute probe interval.
     /// Nowa fork: under the burst observatory a server that went away is left
     /// once the flows failing through it have had it pinged `sampling` times,
     /// long before the scheduled pings of a twenty-minute period would.
@@ -2461,6 +2674,10 @@ mod tests {
         server_b.abort();
     }
 
+    /// End to end: a SOCKS flow routed by a `leastPing` balancer fails to
+    /// open through its dead server, the SOCKS inbound reports it, the
+    /// observatory confirms it with two probes and the next flow takes the
+    /// other server, all long before the ten-minute probe interval.
     #[tokio::test]
     async fn a_dead_server_is_left_after_a_failed_flow_and_two_probes() {
         let (port_a, _, server_a) = socks_server(Duration::ZERO).await;

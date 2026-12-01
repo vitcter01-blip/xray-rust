@@ -113,6 +113,7 @@ impl RuntimeLogger {
 ///
 /// Time is passed in as milliseconds so callers control the clock; pair with
 /// [`monotonic_millis`] in production code.
+#[derive(Debug)]
 pub(crate) struct LogThrottle {
     interval_millis: u64,
     /// `u64::MAX` means no event has been logged yet.

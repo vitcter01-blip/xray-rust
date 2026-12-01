@@ -398,7 +398,10 @@ async fn tun_tcp_open_routed_to_an_outbound_by_its_tag_is_not_retried() {
     })
     .await
     .expect("the refused open fails");
-    assert!(granted.try_recv().is_err(), "a rule's outbound is not replaced");
+    assert!(
+        granted.try_recv().is_err(),
+        "a rule's outbound is not replaced"
+    );
     core.stop().await.expect("stop core");
     server.abort();
 }

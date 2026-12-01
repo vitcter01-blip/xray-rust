@@ -529,10 +529,21 @@
         "tag",
         "selector",
         "strategy",
-        "fallbackTag"
+        "fallbackTag",
+        "sticky"
       ],
       "id": "BALANCER",
-      "notes": "Value types, bounds and activation rules are enforced by the executable parser."
+      "notes": "Value types, bounds and activation rules are enforced by the executable parser. sticky is a fork extension with Ferrum's keys; Xray-core ignores it."
+    },
+    {
+      "context": "$.routing.balancers[].sticky",
+      "fields": [
+        "key",
+        "idleTimeout",
+        "maxKeys"
+      ],
+      "id": "BALANCER_STICKY",
+      "notes": "Fork extension. key: user, sourceIP, destination (default), inboundTag or process, one or a list. idleTimeout: duration string or seconds, default 10m. maxKeys: 16 to 16384, default 4096, least recently used dropped first."
     },
     {
       "context": "$.routing.balancers[].strategy",
@@ -573,10 +584,13 @@
       "context": "$.burstObservatory",
       "fields": [
         "subjectSelector",
-        "pingConfig"
+        "pingConfig",
+        "probeScope",
+        "fullProbeInterval",
+        "fullProbeOnDialError"
       ],
       "id": "BURST_OBSERVATORY",
-      "notes": "pingConfig is required, as in Xray-core. With observatory also present that one drives selection, as in Xray-core, and this one is validated and not run."
+      "notes": "pingConfig is required, as in Xray-core. With observatory also present that one drives selection, as in Xray-core, and this one is validated and not run. probeScope (all or active), fullProbeInterval (default 5m, at least 1m, at most the sampling period) and fullProbeOnDialError (default true) are fork extensions with Ferrum's keys; Xray-core ignores them."
     },
     {
       "context": "$.burstObservatory.pingConfig",

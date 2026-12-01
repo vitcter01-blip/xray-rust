@@ -45,7 +45,11 @@ use carrier::StreamCarrier;
 mod freedom_udp;
 #[cfg(test)]
 mod nowa_selection_tests;
+#[cfg(test)]
+mod nowa_sticky_tests;
+pub(crate) mod sticky;
 pub(crate) use freedom_udp::FreedomUdpSocket;
+use sticky::{StickyFlow, StickyLookup, StickyTable};
 
 use xhttp::*;
 
@@ -1685,6 +1689,8 @@ pub struct OutboundSelectorGroup {
     strategy: RoutingBalancerStrategy,
     least_load_costs: Box<[u64]>,
     fallback_tag: Option<String>,
+    /// Nowa fork: `sticky`.
+    sticky: Option<xray_config::RoutingStickyConfig>,
 }
 
 impl OutboundSelectorGroup {
@@ -1939,6 +1945,7 @@ impl OutboundGraph {
                 strategy: balancer.strategy.clone(),
                 least_load_costs: least_load_costs.into_boxed_slice(),
                 fallback_tag: balancer.fallback_tag.clone(),
+                sticky: balancer.sticky.clone(),
             });
         }
 
@@ -2212,6 +2219,9 @@ struct OutboundHealthAtomicState {
     last_failure: AtomicUsize,
     least_load_metrics: AtomicU64,
     history: Mutex<OutboundHealthWindow>,
+    /// Nowa fork: when a balancer last picked this leaf, in
+    /// [`crate::runtime_log::monotonic_millis`] plus one; zero is never.
+    last_selected_ms: AtomicU64,
 }
 
 /// How a burst observatory's samples become an outbound's health, as
@@ -2363,6 +2373,7 @@ impl Default for OutboundHealthAtomicState {
             last_failure: AtomicUsize::new(OutboundHealthFailure::NONE),
             least_load_metrics: AtomicU64::new(0),
             history: Mutex::new(OutboundHealthWindow::default()),
+            last_selected_ms: AtomicU64::new(0),
         }
     }
 }
@@ -2395,6 +2406,12 @@ pub struct OutboundSelectionOverlay {
     health_epoch: AtomicU64,
     revision: AtomicU64,
     update_lock: Mutex<()>,
+    /// Nowa fork: the pins of each sticky balancer, by group index.
+    sticky: Box<[Option<Mutex<StickyTable>>]>,
+    /// Nowa fork: the core's debug log, for pins that move.
+    logger: Mutex<crate::runtime_log::RuntimeLogger>,
+    sticky_moves: crate::runtime_log::LogThrottle,
+    sticky_resets: crate::runtime_log::LogThrottle,
 }
 
 impl OutboundSelectionOverlay {
@@ -2411,6 +2428,17 @@ impl OutboundSelectionOverlay {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let failure_reports = crate::health::FailureReports::new(graph.leaf_count);
+        let sticky = graph
+            .selector_groups()
+            .iter()
+            .map(|group| {
+                group
+                    .sticky
+                    .as_ref()
+                    .map(|config| Mutex::new(StickyTable::new(config)))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             graph,
             groups,
@@ -2420,6 +2448,10 @@ impl OutboundSelectionOverlay {
             health_epoch: AtomicU64::new(0),
             revision: AtomicU64::new(0),
             update_lock: Mutex::new(()),
+            sticky,
+            logger: Mutex::new(crate::runtime_log::RuntimeLogger::disabled()),
+            sticky_moves: crate::runtime_log::LogThrottle::new(STICKY_LOG_INTERVAL),
+            sticky_resets: crate::runtime_log::LogThrottle::new(STICKY_LOG_INTERVAL),
         }
     }
 
@@ -2735,7 +2767,23 @@ impl OutboundSelectionOverlay {
     /// healthy. `random` and `roundRobin` pick none only when every member is
     /// unhealthy and the balancer has a `fallbackTag`, or when it has no
     /// member at all: see [`Self::is_candidate`].
-    fn select(&self, group_tag: &str) -> Result<Option<OutboundNodeId>, CoreError> {
+    fn select(
+        &self,
+        group_tag: &str,
+        flow: &StickyFlow<'_>,
+    ) -> Result<Option<OutboundNodeId>, CoreError> {
+        let selected = self.select_member(group_tag, flow)?;
+        if let Some(node) = selected {
+            self.mark_selected(node);
+        }
+        Ok(selected)
+    }
+
+    fn select_member(
+        &self,
+        group_tag: &str,
+        flow: &StickyFlow<'_>,
+    ) -> Result<Option<OutboundNodeId>, CoreError> {
         let (group_index, group) = self.group_for_tag(group_tag)?;
         let state = &self.groups[group_index];
         if let Some(member_index) = state.override_member.load(Ordering::Acquire).checked_sub(1) {
@@ -2746,6 +2794,25 @@ impl OutboundSelectionOverlay {
                 .map(Some)
                 .ok_or(CoreError::NoSupportedOutbound);
         }
+        // Nowa fork: a sticky balancer takes the member the key is pinned
+        // to while the strategy could still pick it.
+        let sticky = self.sticky.get(group_index).and_then(Option::as_ref);
+        let sticky_key = sticky
+            .and(group.sticky.as_ref())
+            .and_then(|config| flow.key(&config.key));
+        if let (Some(table), Some(key)) = (sticky, sticky_key.as_deref()) {
+            let now = Instant::now();
+            let mut table = lock_unpoisoned(table);
+            if let StickyLookup::Pinned(node) = table.lookup(key, now) {
+                if self.is_pickable(group, node) {
+                    table.pin(key, node, now);
+                    return Ok(Some(node));
+                }
+                table.unpin(key);
+                drop(table);
+                self.log_sticky_move(group);
+            }
+        }
         let selected = match group.strategy() {
             RoutingBalancerStrategy::Random => self.select_random_eligible(group),
             RoutingBalancerStrategy::RoundRobin => {
@@ -2755,6 +2822,17 @@ impl OutboundSelectionOverlay {
             RoutingBalancerStrategy::LeastPing => self.select_least_ping(group),
             RoutingBalancerStrategy::LeastLoad(settings) => self.select_least_load(group, settings),
         };
+        if let (Some(node), Some(table), Some(key)) = (selected, sticky, sticky_key.as_deref()) {
+            let evicted = lock_unpoisoned(table).pin(key, node, Instant::now());
+            if evicted > 0 {
+                self.log_debug(|| {
+                    format!(
+                        "Debug stickyPin full balancer={} evicted={evicted}",
+                        group.tag()
+                    )
+                });
+            }
+        }
         match (selected, group.fallback_tag()) {
             (Some(node), _) => Ok(Some(node)),
             (None, Some(tag)) => {
@@ -2804,6 +2882,111 @@ impl OutboundSelectionOverlay {
             })
             .min_by_key(|(key, _)| *key)
             .map(|(_, node)| node)
+    }
+
+    /// Nowa fork: whether `group`'s strategy could pick `node` now, the
+    /// test a pinned member passes to keep its pin. `leastPing` and
+    /// `leastLoad` pick only members observed healthy; `random` and
+    /// `roundRobin` those [`Self::is_candidate`] lets through.
+    fn is_pickable(&self, group: &OutboundSelectorGroup, node: OutboundNodeId) -> bool {
+        if is_retry_excluded(node) {
+            return false;
+        }
+        match group.strategy() {
+            RoutingBalancerStrategy::LeastPing | RoutingBalancerStrategy::LeastLoad(_) => {
+                self.health_state_of(node) == OutboundHealthState::Healthy
+            }
+            RoutingBalancerStrategy::Random | RoutingBalancerStrategy::RoundRobin => {
+                self.is_candidate(group, node)
+            }
+        }
+    }
+
+    fn mark_selected(&self, node: OutboundNodeId) {
+        if let Some(health) = self.health_state(node) {
+            health.last_selected_ms.store(
+                crate::runtime_log::monotonic_millis().saturating_add(1),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Nowa fork: whether a balancer picked leaf `node` within `window`.
+    pub(crate) fn selected_within(&self, node: OutboundNodeId, window: Duration) -> bool {
+        let Some(health) = self.health_state(node) else {
+            return false;
+        };
+        let last = health.last_selected_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = crate::runtime_log::monotonic_millis().saturating_add(1);
+        now.saturating_sub(last) <= u64::try_from(window.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Nowa fork: the logger the core writes its debug lines to.
+    pub(crate) fn set_logger(&self, logger: crate::runtime_log::RuntimeLogger) {
+        *lock_unpoisoned(&self.logger) = logger;
+    }
+
+    pub(crate) fn log_debug(&self, message: impl FnOnce() -> String) {
+        let logger = lock_unpoisoned(&self.logger).clone();
+        if logger.is_enabled() {
+            logger.debug(message);
+        }
+    }
+
+    fn log_sticky_move(&self, group: &OutboundSelectorGroup) {
+        if let Some(moved) = self
+            .sticky_moves
+            .register(crate::runtime_log::monotonic_millis())
+        {
+            self.log_debug(|| {
+                format!(
+                    "Debug stickyPin moved balancer={} keys={moved} reason=memberUnavailable",
+                    group.tag()
+                )
+            });
+        }
+    }
+
+    /// Nowa fork: drops the pins to `node` in every sticky balancer, after
+    /// a flow failed to open through it.
+    fn unpin_failed(&self, node: OutboundNodeId) {
+        for (index, table) in self.sticky.iter().enumerate() {
+            let Some(table) = table else {
+                continue;
+            };
+            let dropped = lock_unpoisoned(table).unpin_node(node);
+            if dropped == 0 {
+                continue;
+            }
+            if let Some(events) = self
+                .sticky_resets
+                .register(crate::runtime_log::monotonic_millis())
+            {
+                let group = &self.graph.selector_groups()[index];
+                let member = group.members().iter().position(|member| *member == node);
+                self.log_debug(|| {
+                    format!(
+                        "Debug stickyPin reset balancer={} member={} keys={dropped} events={events} reason=openFailed",
+                        group.tag(),
+                        member.map_or_else(|| "?".to_owned(), |member| member.to_string()),
+                    )
+                });
+            }
+        }
+    }
+
+    /// Nowa fork: the pins of `group_tag`, for tests.
+    #[cfg(test)]
+    pub(crate) fn sticky_pins(&self, group_tag: &str) -> usize {
+        let Ok((index, _)) = self.group_for_tag(group_tag) else {
+            return 0;
+        };
+        self.sticky[index]
+            .as_ref()
+            .map_or(0, |table| lock_unpoisoned(table).len())
     }
 
     fn group_for_tag(&self, group_tag: &str) -> Result<(usize, &OutboundSelectorGroup), CoreError> {
@@ -2859,6 +3042,7 @@ impl OutboundSelectionOverlay {
     pub(crate) fn report_dial_failure(&self, node: OutboundNodeId) {
         if let Some(index) = self.leaf_index(node) {
             self.failure_reports.report(index);
+            self.unpin_failed(node);
         }
     }
 
@@ -3885,7 +4069,9 @@ impl OutboundRouter {
             target_port,
         );
         match routed_target {
-            Some(target) => self.node_for_target(target),
+            Some(target) => {
+                self.node_for_target(target, &StickyFlow::new(route, target_domain, target_ip))
+            }
             None => self.select_default_configured_node(),
         }
     }
@@ -3954,7 +4140,10 @@ impl OutboundRouter {
             Some(target_network(target)),
             Some(target.port),
         ) {
-            return self.node_for_target(routed_target);
+            return self.node_for_target(
+                routed_target,
+                &StickyFlow::new(route, target_domain(target), target_ip(target)),
+            );
         }
 
         if policy.routing.domain_strategy == RoutingDomainStrategy::IpIfNonMatch {
@@ -3967,7 +4156,10 @@ impl OutboundRouter {
                     Some(target_network(target)),
                     Some(target.port),
                 ) {
-                    return self.node_for_target(routed_target);
+                    return self.node_for_target(
+                        routed_target,
+                        &StickyFlow::new(route, target_domain(target), Some(resolved_ip)),
+                    );
                 }
             }
         }
@@ -4031,7 +4223,14 @@ impl OutboundRouter {
         )
         .await?
         {
-            Some(target) => self.node_for_target(target)?,
+            Some(routed) => self.node_for_target(
+                routed,
+                &StickyFlow::new(
+                    route,
+                    target_domain(target).or(target_domain(dial_target)),
+                    target_ip(dial_target).or(target_ip(target)),
+                ),
+            )?,
             None => self.select_default_configured_node()?,
         };
         // A loopback's connection is the same Xray-core outbound session, so
@@ -4069,15 +4268,28 @@ impl OutboundRouter {
             .ok_or(CoreError::NoSupportedOutbound)
     }
 
-    fn node_for_target(&self, target: &RoutingRuleTarget) -> Result<OutboundNodeId, CoreError> {
+    fn node_for_target(
+        &self,
+        target: &RoutingRuleTarget,
+        flow: &StickyFlow<'_>,
+    ) -> Result<OutboundNodeId, CoreError> {
         match target {
             RoutingRuleTarget::Outbound(tag) => self.node_for_tag(tag),
-            RoutingRuleTarget::Balancer(tag) => match self.selection().select(tag)? {
+            RoutingRuleTarget::Balancer(tag) => match self.selection().select(tag, flow)? {
                 Some(node) => Ok(node),
                 None => self.select_default_configured_node(),
             },
         }
     }
+}
+
+/// Nowa fork: at most one line per this long about pins that move.
+const STICKY_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 tokio::task_local! {
@@ -8065,6 +8277,7 @@ mod tests {
             selectors: vec!["proxy-".to_owned()],
             strategy,
             fallback_tag: Some("direct".to_owned()),
+            sticky: None,
         }];
         config.routing.rules = vec![RoutingRule {
             attributes: None,
@@ -9022,6 +9235,7 @@ mod tests {
             selectors: vec!["dns-".to_owned()],
             strategy: RoutingBalancerStrategy::Random,
             fallback_tag: None,
+            sticky: None,
         }];
         config.routing.rules[0].target = RoutingRuleTarget::Balancer("dns-group".to_owned());
         let router = OutboundRouter::new(Arc::new(config));

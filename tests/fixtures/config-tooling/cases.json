@@ -292,6 +292,13 @@
                 "direct"
               ],
               "fallbackTag": "direct",
+              "sticky": {
+                "key": [
+                  "destination"
+                ],
+                "idleTimeout": "10m",
+                "maxKeys": 64
+              },
               "strategy": {
                 "type": "leastLoad",
                 "settings": {
@@ -326,6 +333,7 @@
       "accepted": true,
       "objects": {
         "BALANCER": "/routing/balancers/0",
+        "BALANCER_STICKY": "/routing/balancers/0/sticky",
         "BALANCER_STRATEGY": "/routing/balancers/0/strategy",
         "LEAST_LOAD": "/routing/balancers/0/strategy/settings",
         "LEAST_LOAD_COST": "/routing/balancers/0/strategy/settings/costs/0"

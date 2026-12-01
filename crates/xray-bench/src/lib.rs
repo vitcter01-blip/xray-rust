@@ -9320,6 +9320,7 @@ fn phase2_selector_config(member_count: usize) -> CoreConfig {
                 selectors: vec!["proxy-".to_owned()],
                 strategy: RoutingBalancerStrategy::RoundRobin,
                 fallback_tag: Some("proxy-0000".to_owned()),
+                sticky: None,
             }],
             ..RoutingConfig::default()
         },
